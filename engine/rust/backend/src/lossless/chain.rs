@@ -19,6 +19,7 @@ pub enum Program {
     GenerateHigh,
     PqToLinear,
     LinearToPq,
+    LinearToPackedPq,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +29,8 @@ pub struct Settings {
     pub inverse_scale: f32,
     pub performance: bool,
     pub encoding: Encoding,
+    /// Only the final destinations use RGB10_A2. Keep the model inputs unchanged.
+    pub packed_output: bool,
     /// Every image any output set can receive.
     pub destinations: usize,
 }
@@ -385,10 +388,19 @@ pub fn build(settings: &Settings) -> Graph<Program> {
         let batch = generate(&mut graph, working);
         graph.shared.push(batch);
     }
+    let encode = if settings.packed_output {
+        debug_assert!(pq);
+        Program::LinearToPackedPq
+    } else {
+        Program::LinearToPq
+    };
     for index in 0..settings.destinations {
         let to = Graph::<Program>::destination(index);
+        if settings.packed_output {
+            graph.images[to].format = vk::Format::A2B10G10R10_UNORM_PACK32;
+        }
         let batch = match working {
-            Some(working) => vec![vec![convert(&mut graph, Program::LinearToPq, working, to)]],
+            Some(working) => vec![vec![convert(&mut graph, encode, working, to)]],
             None => generate(&mut graph, to),
         };
         graph.finish.push(vec![batch]);
@@ -407,6 +419,7 @@ mod tests {
             inverse_scale: 1.0,
             performance: false,
             encoding: Encoding::Sdr8,
+            packed_output: false,
             destinations: 3,
         }
     }
@@ -471,6 +484,39 @@ mod tests {
             let (count, dispatches) = batches(settings(width, height));
             assert_eq!(dispatches, 65);
             assert!((50..=62).contains(&count), "{width}×{height}: {count}");
+        }
+    }
+
+    #[test]
+    fn packed_hdr10_only_changes_the_destinations_and_last_conversion() {
+        for performance in [true, false] {
+            let settings = Settings {
+                encoding: Encoding::Hdr10Pq,
+                performance,
+                destinations: 12 + 6,
+                ..settings(1921, 1081)
+            };
+            let ordinary = build(&settings);
+            let packed = build(&Settings {
+                packed_output: true,
+                ..settings
+            });
+            crate::graph::tests::check(&packed);
+            assert_eq!(packed.finish.len(), settings.destinations);
+            let internal = 2 + settings.destinations;
+            assert_eq!(packed.images[..2], ordinary.images[..2]);
+            assert!(packed.images[2..internal]
+                .iter()
+                .all(|i| i.format == vk::Format::A2B10G10R10_UNORM_PACK32));
+            assert_eq!(packed.images[internal..], ordinary.images[internal..]);
+            assert_eq!(packed.passes.len(), ordinary.passes.len());
+            for (p, mut expected) in packed.passes.iter().zip(ordinary.passes) {
+                if expected.program == Program::LinearToPq {
+                    expected.program = Program::LinearToPackedPq;
+                    assert_eq!(packed.images[expected.sampled[0]].format, HIGH);
+                }
+                assert_eq!(*p, expected);
+            }
         }
     }
 

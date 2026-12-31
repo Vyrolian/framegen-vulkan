@@ -36,13 +36,13 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 | `swapchain-hold` | A guarded call held the swapchain lock for at least 1 ms. Includes context, Vulkan command, begin, end and duration in ns. |
 | `marker-stall` | A lower `vkSetLatencyMarkerNV` call lasted at least 1 ms. Includes context, marker number, Reflex frame ID, begin, end and duration in ns. The worker can use the swapchain during the call. |
 | `discarded` | The compositor never showed it |
-| `generation-gpu` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, the source copy and G1 completion ticks, tick period, generated count and worker readiness time |
+| `generation-gpu` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, the source copy start and end ticks and G1 completion tick, tick period, generated count and worker readiness time |
 | `copy-gpu`, `calibration` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, GPU ticks of each measured copy and, when supported, pairs of GPU and host time |
 | `surface-end` | Feedback that was still missing at the end |
 
 `context` counts swapchains in the process. `source` and `ordinal` name the output, `generated` tells its kind. Host times are `CLOCK_MONOTONIC` in nanoseconds, zero if unknown.
 
-Join `generation-gpu` to `source` by `context` and `source`. The GPU writes `source_copy_end_ticks` after copying the application image and `g1_end_ticks` after generating the first image, including a direct image. Subtract the ticks before multiplying by `period_ns`. Use `calibration` to map either timestamp to the host clock. `worker_ready_ns` is when the worker checked the completed work, which may be later than GPU completion. For a batch waiting for all outputs this is the batch observation. `count` is the number requested from the generator. Empty batches, timeouts, missing queries and unsupported paths can leave gaps. Live readings alone do not enable these queries.
+Join `generation-gpu` to `source` by `context` and `source`. The GPU writes `source_copy_begin_ticks` before the barriers and copy from the application image, `source_copy_end_ticks` after that copy and `g1_end_ticks` after generating the first image, including a direct image. Subtract the ticks before multiplying by `period_ns`. Use `calibration` to map each timestamp to the host clock. `worker_ready_ns` is when the worker checked the completed work, which may be later than GPU completion. For a batch waiting for all outputs this is the batch observation. `count` is the number requested from the generator. Empty batches, timeouts, missing queries and unsupported paths can leave gaps. Live readings alone do not enable these queries.
 
 On the mixed producer, `entered_ns` marks entry to the game's present before the layer waits for an output set. The existing `arrival_ns` is sampled after [admission](frame.md#admission). Their difference includes any wait and the initial bookkeeping of the call. Use `entered_ns` for the game's present cadence when available. In watch mode both times refer to the first observed present of the group.
 

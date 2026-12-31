@@ -97,6 +97,8 @@ For games started through `fgvk`, turn on **Pacing log** in the Logging section 
 
 The Rust renderer writes `fgvk-rust-pacing-<pid>-<timestamp>.log` in its own format, which the [log analyzer](#log-analyzer) reads.
 
+For a single `generation-gpu` record, subtract `source_copy_begin_ticks` from `source_copy_end_ticks` to measure the source copy including its barriers. Subtract `source_copy_end_ticks` from `g1_end_ticks` for generation through G1. Multiply by `period_ns` for nanoseconds. Both spans can include scheduling delays. Older logs lack the start tick. Output copies have separate `copy-gpu` records.
+
 Turn on **Pacing log** and **GPU cost** for paired measurements, or set `FGVK_PACING_PROFILE=1` and `FGVK_PACING_PROFILE_GPU_SPLIT=1`. For each `generation-gpu` record compare `source_copy_end_ticks` and `g1_end_ticks` with their values on the preceding source in the same context. Multiply each difference by `period_ns` to get the two frame intervals in nanoseconds. Skip gaps in source numbers. See [trace fields](spec/diagnostics.md#trace) for availability and clock conversion.
 
 The rest of this section describes logs from before 2.0.0, when the renderer was written in C++.

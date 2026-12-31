@@ -48,11 +48,41 @@ pub(super) struct Setup {
     pub(super) measure: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FirstDraw {
+    Disabled,
+    Sleet,
+    PackedLossless,
+}
+
+impl FirstDraw {
+    /// Only Sleet can fall back to a blit into a non-storage display image.
+    pub(super) fn supported(self, packed: bool) -> bool {
+        match self {
+            Self::Sleet => true,
+            Self::PackedLossless => packed,
+            Self::Disabled => false,
+        }
+    }
+}
+
+#[test]
+fn lossless_direct_requires_a_packed_storage_destination() {
+    for packed in [false, true] {
+        assert_eq!(FirstDraw::PackedLossless.supported(packed), packed);
+        assert!(FirstDraw::Sleet.supported(packed));
+        assert!(!FirstDraw::Disabled.supported(packed));
+    }
+}
+
 impl Setup {
     /// The first generated frame of a batch can be generated in its screen
     /// image. The rest are copied. In compatibility mode all are.
-    pub(super) fn draws_first(&self) -> bool {
-        self.capacity > 0 && self.profiles.as_ref().is_some_and(Profiles::draws_first)
+    pub(super) fn first_draw(&self) -> FirstDraw {
+        self.profiles
+            .as_ref()
+            .filter(|_| self.capacity > 0)
+            .map_or(FirstDraw::Disabled, Profiles::first_draw)
     }
 
     /// Real frames are copied on the game's queue, into images that are held
@@ -198,8 +228,10 @@ impl Setup {
             if !props.optimal_tiling_features.contains(required) {
                 return Err(UNSUPPORTED);
             }
-            if format == color.format && color.packed_sources(sleet, props.optimal_tiling_features)
-            {
+            if format != color.format {
+                continue;
+            }
+            if color.packed_sources(sleet, props.optimal_tiling_features) {
                 match factory.support.check_image(
                     format,
                     extent,
@@ -211,25 +243,27 @@ impl Setup {
                     Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => {}
                     Err(error) => return Err(error),
                 }
-                if packed.is_some()
-                    && color.packed_output()
-                    && factory.split().is_some()
-                    && (!factory.uses.draws || factory.packed)
-                    && props
-                        .optimal_tiling_features
-                        .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
-                {
-                    match factory.support.check_image(
-                        format,
-                        extent,
-                        1,
-                        Usage::STORAGE | Usage::TRANSFER_SRC,
-                        vk::ImageCreateFlags::empty(),
-                    ) {
-                        Ok(()) => output = true,
-                        Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => {}
-                        Err(error) => return Err(error),
-                    }
+            }
+            // Lossless converts its floating-point result to PQ in a separate
+            // pass. Only Sleet's packed finish also requires packed sources.
+            if (!sleet || packed.is_some())
+                && color.packed_output()
+                && factory.split().is_some()
+                && (!factory.uses.draws || factory.packed)
+                && props
+                    .optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+            {
+                match factory.support.check_image(
+                    format,
+                    extent,
+                    1,
+                    Usage::STORAGE | Usage::TRANSFER_SRC,
+                    vk::ImageCreateFlags::empty(),
+                ) {
+                    Ok(()) => output = true,
+                    Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => {}
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -883,6 +917,9 @@ impl Generator {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+            if let Some(stamp) = self.first_stamp {
+                stamp.before_copy(d, slot.command);
+            }
             copy::source(d, slot.command, source, targets, extent);
             if let Some(stamp) = self.first_stamp {
                 stamp.copied(d, slot.command);

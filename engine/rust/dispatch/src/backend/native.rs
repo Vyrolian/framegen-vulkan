@@ -127,7 +127,12 @@ pub unsafe fn open(
             performance: info.performance != 0,
             split_outputs: model.native_fp16() && split_outputs(info),
         };
-        let context = lossless::open(&exchange, &model, quality).map_err(report)?;
+        let context = if options.packed_output {
+            lossless::open_packed_hdr10(&exchange, &model, quality, direct)
+        } else {
+            lossless::open(&exchange, &model, quality)
+        }
+        .map_err(report)?;
         log!(
             "framegen-vulkan: model DLL inspected: component=lsfg; {}; setup_ms={}",
             model.describe(),

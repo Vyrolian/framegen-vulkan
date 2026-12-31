@@ -15,6 +15,7 @@ use crate::{
     spirv::{self, split},
     Context, Encoding, Error, Exchange, Result,
 };
+use ash::vk;
 use chain::{Program, Settings};
 pub use model::Model;
 use std::sync::Arc;
@@ -39,6 +40,7 @@ fn shader(model: &Model, program: Program, quality: Quality) -> Result<Shader> {
     let id = match program {
         Program::PqToLinear => return Ok(embedded(&shaders::HDR10_PQ_TO_SC_RGB)),
         Program::LinearToPq => return Ok(embedded(&shaders::SC_RGB_TO_HDR10_PQ)),
+        Program::LinearToPackedPq => return Ok(embedded(&shaders::SC_RGB_TO_PACKED_PQ)),
         Program::GenerateHigh => model::GENERATE,
         Program::Stage(id) => id,
     };
@@ -74,6 +76,39 @@ fn shader(model: &Model, program: Program, quality: Quality) -> Result<Shader> {
 /// # Safety
 /// The exchange must meet its documented contract until the context closes.
 pub unsafe fn open(exchange: &Exchange<'_>, model: &Model, quality: Quality) -> Result<Context> {
+    // SAFETY: ordinary exchange with no direct images.
+    unsafe { open_exchange(exchange, model, quality, None) }
+}
+
+/// Encode PQ straight into packed private or direct outputs.
+///
+/// # Safety
+/// The contract of `open` applies, with A2B10G10R10 UNORM storage images
+/// for all destinations. Both sources must still be RGBA16F.
+/// Supply live direct images in swapchain order and enable extended storage formats.
+pub unsafe fn open_packed_hdr10(
+    exchange: &Exchange<'_>,
+    model: &Model,
+    quality: Quality,
+    direct: &[vk::Image],
+) -> Result<Context> {
+    if exchange.encoding != Encoding::Hdr10Pq
+        || !exchange.converted.is_empty()
+        || direct.len() > 64
+        || direct.contains(&vk::Image::null())
+    {
+        return Err(Error::new("invalid packed Lossless HDR10 exchange"));
+    }
+    // SAFETY: the caller guarantees the packed format and direct image lifetimes.
+    unsafe { open_exchange(exchange, model, quality, Some(direct)) }
+}
+
+unsafe fn open_exchange(
+    exchange: &Exchange<'_>,
+    model: &Model,
+    quality: Quality,
+    packed: Option<&[vk::Image]>,
+) -> Result<Context> {
     if !(1.0..=4.0).contains(&quality.inverse_scale) {
         return Err(Error::new("motion scale is outside its supported range"));
     }
@@ -82,7 +117,8 @@ pub unsafe fn open(exchange: &Exchange<'_>, model: &Model, quality: Quality) -> 
         inverse_scale: quality.inverse_scale,
         performance: quality.performance,
         encoding: exchange.encoding,
-        destinations: exchange.destinations.len(),
+        packed_output: packed.is_some(),
+        destinations: exchange.destinations.len() + packed.map_or(0, <[_]>::len),
     });
     let linear = matches!(exchange.encoding, Encoding::ScRgbLinear | Encoding::Hdr10Pq);
     // The model's constant buffer: input offset, first iterations, colour
@@ -93,10 +129,12 @@ pub unsafe fn open(exchange: &Exchange<'_>, model: &Model, quality: Quality) -> 
     constants[6] = quality.inverse_scale.to_bits();
     constants[crate::context::TIMESTAMP] = 0.5f32.to_bits();
     constants[8] = 0.5f32.to_bits();
-    // SAFETY: forwarded from the caller.
+    let load = |program| shader(model, program, quality);
+    // SAFETY: each entry point supplies exactly the images described by its graph.
     unsafe {
-        Context::open(exchange, &graph, constants, |program| {
-            shader(model, program, quality)
-        })
+        match packed {
+            Some(images) => Context::open_direct(exchange, &graph, constants, images, load),
+            None => Context::open(exchange, &graph, constants, load),
+        }
     }
 }

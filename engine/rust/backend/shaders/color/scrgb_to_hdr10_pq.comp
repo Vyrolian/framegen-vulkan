@@ -4,7 +4,11 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 16) uniform sampler sourceSampler;
 layout(set = 0, binding = 32) uniform texture2D sourceTexture;
+#ifdef PACKED_OUTPUT
+layout(rgb10_a2, set = 0, binding = 48) uniform writeonly image2D destinationImage;
+#else
 layout(rgba16f, set = 0, binding = 48) uniform writeonly image2D destinationImage;
+#endif
 
 const float pqM1 = 2610.0 / 16384.0;
 const float pqM2 = 2523.0 / 32.0;

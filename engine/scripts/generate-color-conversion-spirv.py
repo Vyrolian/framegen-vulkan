@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the embedded HDR colour-conversion SPIR-V for C++ and Rust."""
+"""Regenerate the embedded HDR colour-conversion SPIR-V."""
 
 from __future__ import annotations
 
@@ -18,8 +18,9 @@ SHADER_DIR = ROOT / "rust/backend/shaders/color"
 OUTPUT = ROOT / "rust/backend/src/lossless/shaders.rs"
 HASH_MANIFEST = SHADER_DIR / "color_conversion_spirv.hashes"
 SHADERS = (
-    ("hdr10_pq_to_scrgb.comp", "hdr10PqToScRgbSpirv"),
-    ("scrgb_to_hdr10_pq.comp", "scRgbToHdr10PqSpirv"),
+    ("hdr10_pq_to_scrgb.comp", "hdr10PqToScRgbSpirv", ()),
+    ("scrgb_to_hdr10_pq.comp", "scRgbToHdr10PqSpirv", ()),
+    ("scrgb_to_hdr10_pq.comp", "scRgbToPackedPqSpirv", ("-DPACKED_OUTPUT",)),
 )
 
 
@@ -46,19 +47,16 @@ def rust_module(arrays: list[tuple[str, bytes]]) -> str:
     return "\n".join((*lines, ""))
 
 
-def source_hashes() -> list[tuple[str, str]]:
-    return [
-        (
-            filename,
-            hashlib.sha256((SHADER_DIR / filename).read_bytes()).hexdigest(),
-        )
-        for filename, _symbol in SHADERS
-    ]
+def source_hash(filename: str, flags: tuple[str, ...]) -> str:
+    digest = hashlib.sha256((SHADER_DIR / filename).read_bytes())
+    for flag in flags:
+        digest.update(b"\0" + flag.encode())
+    return digest.hexdigest()
 
 
 def embedded_payloads(module: str) -> dict[str, bytes]:
     payloads = {}
-    for _filename, symbol in SHADERS:
+    for _filename, symbol, _flags in SHADERS:
         match = re.search(rf"^pub static {rust_name(symbol)}: \[u32; \d+\] = \[(.*?)^\];", module, re.DOTALL | re.MULTILINE)
         if match is None:
             raise SystemExit(f"Embedded SPIR-V array is missing: {symbol}")
@@ -82,9 +80,9 @@ def recorded_payload_hashes() -> dict[str, tuple[str, str, str]]:
                 f"Invalid embedded SPIR-V hash record on line {line_number}"
             )
         filename, symbol, source_digest, payload_digest = fields
-        if filename in records:
-            raise SystemExit(f"Duplicate embedded SPIR-V hash record: {filename}")
-        records[filename] = (symbol, source_digest, payload_digest)
+        if symbol in records:
+            raise SystemExit(f"Duplicate embedded SPIR-V hash record: {symbol}")
+        records[symbol] = (filename, source_digest, payload_digest)
     return records
 
 
@@ -92,12 +90,11 @@ def check_source_hashes() -> None:
     module = OUTPUT.read_text(encoding="utf-8")
     payloads = embedded_payloads(module)
     recorded = recorded_payload_hashes()
-    symbols = dict(SHADERS)
     expected = {
-        filename: (symbols[filename], digest, hashlib.sha256(payloads[symbols[filename]]).hexdigest())
-        for filename, digest in source_hashes()
+        symbol: (filename, source_hash(filename, flags), hashlib.sha256(payloads[symbol]).hexdigest())
+        for filename, symbol, flags in SHADERS
     }
-    if recorded != expected or module != rust_module([(symbol, payloads[symbol]) for _filename, symbol in SHADERS]):
+    if recorded != expected or module != rust_module(list(payloads.items())):
         stale = [name for name in sorted({*recorded, *expected}) if recorded.get(name) != expected.get(name)]
         raise SystemExit(
             f"Embedded colour-conversion SPIR-V is stale: {', '.join(stale) or OUTPUT.name}. "
@@ -110,10 +107,11 @@ def generate() -> None:
     arrays: list[tuple[str, bytes]] = []
     records = []
     with nullcontext(tempfile.mkdtemp(prefix="fgvk-spirv-")) as temp_dir:
-        for (filename, digest), (_filename, symbol) in zip(source_hashes(), SHADERS):
-            binary = Path(temp_dir) / f"{filename}.spv"
+        for filename, symbol, flags in SHADERS:
+            digest = source_hash(filename, flags)
+            binary = Path(temp_dir) / f"{symbol}.spv"
             subprocess.run(
-                ["glslangValidator", "-V", "--quiet", "-o", str(binary), str(SHADER_DIR / filename)],
+                ["glslangValidator", "-V", "--quiet", *flags, "-o", str(binary), str(SHADER_DIR / filename)],
                 check=True,
             )
             data = binary.read_bytes()

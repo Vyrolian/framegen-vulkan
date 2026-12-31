@@ -32,7 +32,7 @@ const fn offset(outputs: usize, phase: usize, output: usize) -> usize {
 }
 
 /// One acquired image and the binary semaphores guarding its write.
-/// The index is in the image list passed to `flow::prepare_direct`.
+/// The index is in the provider's list of direct images in swapchain order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectOutput {
     pub index: usize,

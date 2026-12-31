@@ -69,7 +69,8 @@ impl Options<'_> {
         }
         if self.packed_output
             && (self.encoding != Encoding::Hdr10Pq
-                || self.packed_sources != Some(vk::Format::A2B10G10R10_UNORM_PACK32)
+                || (matches!(self.algorithm, Algorithm::OpticalFlow { .. })
+                    && self.packed_sources != Some(vk::Format::A2B10G10R10_UNORM_PACK32))
                 || !self.converted.is_empty())
         {
             return Err(Status::ERROR_FORMAT_NOT_SUPPORTED);
@@ -91,8 +92,8 @@ impl Options<'_> {
 /// Supply matching device handles, resolvers, synchronized queue and family, exchange images
 /// in `options.encoding.format()` and a zero timeline. When `packed_sources`
 /// is set, both sources use that format and support filtered sampling.
-/// With packed_output, private and direct destinations use that format too
-/// and support storage writes.
+/// With packed_output, all destinations are A2B10G10R10 UNORM storage
+/// images. Lossless keeps its RGBA16F sources even then.
 /// Set shader_float16 only if enabled at device creation. Keep resources live through close
 /// after GPU completion. Any DLL path is needed only during this call.
 pub unsafe fn attach(info: &Attach, options: Options<'_>) -> Result<Context, Status> {
@@ -101,12 +102,12 @@ pub unsafe fn attach(info: &Attach, options: Options<'_>) -> Result<Context, Sta
 }
 
 /// Attach with optional direct destinations in swapchain enumeration order.
-/// DLLs keep using their ordinary destinations.
+/// Lossless can draw directly only with packed HDR10 output.
 ///
 /// # Safety
 /// The contract of `attach` applies. Direct images must remain live until
 /// this context closes. Without conversion they require STORAGE usage and
-/// a format matching the encoding. With conversion, the usual blit into
+/// the same format as private destinations. With conversion, the usual blit into
 /// their format must be supported. The queue must be allowed to write them.
 pub unsafe fn attach_direct(
     info: &Attach,
@@ -251,6 +252,38 @@ mod tests {
         },
         converted: &[],
     };
+
+    #[test]
+    fn packed_lossless_requires_hdr10_and_no_conversion_or_packed_sources() {
+        let packed = Options {
+            algorithm: Algorithm::Lossless(Path::new("Lossless.dll")),
+            encoding: Encoding::Hdr10Pq,
+            packed_output: true,
+            ..CONTROL
+        };
+        assert_eq!(packed.check(), Ok(()));
+        let converted = [vk::Image::null()];
+        for invalid in [
+            Options {
+                encoding: Encoding::Sdr8,
+                ..packed
+            },
+            Options {
+                converted: &converted,
+                ..packed
+            },
+            Options {
+                packed_sources: Some(vk::Format::A2B10G10R10_UNORM_PACK32),
+                ..packed
+            },
+            Options {
+                algorithm: CONTROL.algorithm,
+                ..packed
+            },
+        ] {
+            assert_eq!(invalid.check(), Err(Status::ERROR_FORMAT_NOT_SUPPORTED));
+        }
+    }
 
     #[test]
     fn packed_sources_never_reach_the_dll_model() {

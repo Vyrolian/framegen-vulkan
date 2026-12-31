@@ -3,7 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! The scheduling thread owns the active exchange and unpublished replacement.
 //! On mixed output only snapshots of submitted work cross to the worker.
-use super::{Algorithm, Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
+use super::{Algorithm, Color, Factory, FirstDraw, Generator, Result, Setup, FAILED, UNSUPPORTED};
 use crate::{
     feed::Work,
     hold::Point,
@@ -131,11 +131,15 @@ impl Profiles {
 
     /// The model that is selected now can draw into screen images. Frame
     /// generation may still be off, and starts with the next edit.
-    pub(super) fn draws_first(&self) -> bool {
-        let selected = self.settings.snapshot(true);
-        self.sleet.is_some()
-            && !self.startup.startup.compatibility
-            && selected.is_some_and(|entry| entry.profile().resources.optical_flow)
+    pub(super) fn first_draw(&self) -> FirstDraw {
+        if self.startup.startup.compatibility {
+            return FirstDraw::Disabled;
+        }
+        match self.settings.snapshot(true) {
+            Some(entry) if !entry.profile().resources.optical_flow => FirstDraw::PackedLossless,
+            Some(_) if self.sleet.is_some() => FirstDraw::Sleet,
+            _ => FirstDraw::Disabled,
+        }
     }
 
     /// Where the profile or the environment wants frames copied.

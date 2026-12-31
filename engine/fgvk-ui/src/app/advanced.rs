@@ -127,7 +127,7 @@ impl App {
         if !copies {
             hint(
                 ui,
-                "Direct uses extra display images when available. Lossless Scaling and unsupported paths use Copy.",
+                "Direct uses extra display images when available. Lossless Scaling supports Direct on compatible HDR10 displays. Other paths fall back to Copy.",
             );
         }
 

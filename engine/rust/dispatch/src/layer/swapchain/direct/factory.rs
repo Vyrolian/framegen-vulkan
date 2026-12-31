@@ -491,15 +491,21 @@ impl Factory {
         modes: &[vk::PresentModeKHR],
         allow_packed: bool,
     ) -> Option<Ahead> {
-        let wanted = self.backend.as_ref().map_or(Uses::default(), |b| Uses {
-            draws: b.draws_first(),
-            places: b.places_real(),
-        });
-        if self.transport().is_some()
-            || self.split().is_none()
-            || !self.independent
-            || wanted.count() == 0
-        {
+        let backend = self.backend.as_ref()?;
+        if self.transport().is_some() || self.split().is_none() || !self.independent {
+            return None;
+        }
+        let draw = backend.first_draw();
+        let packed = allow_packed
+            && draw != generation::FirstDraw::Disabled
+            && app.image_format == vk::Format::A2B10G10R10_UNORM_PACK32
+            && generation::color::Color::classify(app, state.origins.wine_wayland(app.surface))
+                .is_ok_and(|color| color.packed_output());
+        let wanted = Uses {
+            draws: draw.supported(packed),
+            places: backend.places_real(),
+        };
+        if wanted.count() == 0 {
             return None;
         }
         let used = self.support.output_mode_override(app);
@@ -512,14 +518,10 @@ impl Factory {
             draws: false,
             ..wanted
         };
-        let packed = allow_packed
-            && wanted.draws
-            && app.image_format == vk::Format::A2B10G10R10_UNORM_PACK32
-            && generation::color::Color::classify(app, state.origins.wine_wayland(app.surface))
-                .is_ok_and(|color| color.packed_output());
         let found = [(wanted, packed), (wanted, false), (copies, false)]
             .into_iter()
             .skip(usize::from(!packed))
+            .filter(|(uses, packed)| !uses.draws || draw.supported(*packed))
             .filter(|(uses, _)| uses.count() > 0)
             .find_map(|(uses, packed)| self.support.ahead(app, modes, used, uses, packed));
         let Some(ahead) = found else {

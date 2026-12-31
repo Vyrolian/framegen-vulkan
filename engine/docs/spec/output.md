@@ -272,7 +272,7 @@ The first generated output of a batch is drawn straight into a lower image where
 
 It is possible if all of these hold. They are checked when the swapchain is created:
 
-- The profile does not ask for `compatibility`, and it uses the built-in optical flow. Lossless Scaling always draws into its own images.
+- The profile allows Direct and uses Sleet or [packed HDR10 output](generation.md#what-the-generator-is-given) with Lossless Scaling. Lossless Scaling needs an A2B10G10R10 UNORM storage view on every destination. A live switch can reuse compatible reservations. Without them the worker copies the generated frames.
 - The route is `compute-wsi`, and the [driver synchronizes explicitly](swapchain.md#explicit-synchronization).
 - The surface allows the usage and enough images, and the driver can release an image without showing it (`VK_EXT_swapchain_maintenance1`).
 

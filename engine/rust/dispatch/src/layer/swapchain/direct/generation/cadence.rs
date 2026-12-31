@@ -122,6 +122,12 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
+    // The split trace prefixes the usual G1 and optional final timestamp
+    // with both ends of the source copy. A real-only clock reuses slot zero.
+    fn first_index(index: u32, split: bool) -> u32 {
+        index + 2 * u32::from(split)
+    }
+
     pub fn calibrate(&mut self, target: &mut Target, device: &ash::Device, last: bool) -> bool {
         if !last {
             self.last = None;
@@ -154,7 +160,7 @@ impl Stamp {
         {
             return Ok(None);
         }
-        let index = self.index + u32::from(self.split) + u32::from(count > 1);
+        let index = Self::first_index(self.index, self.split) + u32::from(count > 1);
         let mut tick = [0u64];
         // SAFETY: the owner checked the source's final signal before this
         // read and cannot reuse the set until the next generation submit.
@@ -172,18 +178,36 @@ impl Stamp {
         }
     }
 
+    pub fn before_copy(self, device: &ash::Device, cmd: vk::CommandBuffer) {
+        if !self.split {
+            return;
+        }
+        // SAFETY: this command owns both source queries after the submit waits.
+        unsafe {
+            device.cmd_reset_query_pool(cmd, self.pool, self.index, 2);
+            device.cmd_write_timestamp(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                self.pool,
+                self.index,
+            );
+        }
+    }
+
     pub fn copied(self, device: &ash::Device, cmd: vk::CommandBuffer) {
         if !self.split && self.clock != Some(Clock::Real) {
             return;
         }
         // SAFETY: this source owns the set. Its previous release orders reuse.
         unsafe {
-            device.cmd_reset_query_pool(cmd, self.pool, self.index, 1);
+            if !self.split {
+                device.cmd_reset_query_pool(cmd, self.pool, self.index, 1);
+            }
             device.cmd_write_timestamp(
                 cmd,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 self.pool,
-                self.index,
+                self.index + u32::from(self.split),
             );
         }
     }
@@ -195,11 +219,11 @@ impl Stamp {
         count: usize,
     ) -> Result<Option<Tick>> {
         let ready = self.split.then(Trace::arrival_time);
-        let mut ticks = [0u64; 2];
+        let mut ticks = [0u64; 3];
         let samples = if self.split {
             &mut ticks[..]
         } else {
-            &mut ticks[..1]
+            &mut ticks[1..2]
         };
         // SAFETY: the worker owns the output set until it returns the packet.
         // The first output signal follows both reset and write. Never wait here.
@@ -216,7 +240,7 @@ impl Stamp {
                 if let (Some(trace), Some(ready)) = (trace, ready) {
                     trace.generation_gpu(count, ticks, self.period, ready);
                 }
-                Ok(self.sample(ticks))
+                Ok(self.sample([ticks[1], ticks[2]]))
             }
             Err(vk::Result::ERROR_DEVICE_LOST) => Err(vk::Result::ERROR_DEVICE_LOST),
             Err(_) => Ok(None),
@@ -247,7 +271,7 @@ pub(super) fn record(
 ) -> Result<Vec<Stamp>> {
     let d = &factory.device;
     let commands_per_set = 1 + u32::from(clock == Some(Clock::Target));
-    let width = commands_per_set + u32::from(split);
+    let width = Stamp::first_index(0, split) + commands_per_set;
     let queries = vk::QueryPoolCreateInfo::default()
         .query_type(vk::QueryType::TIMESTAMP)
         .query_count(sets as u32 * width);
@@ -273,7 +297,7 @@ pub(super) fn record(
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
             let index = i as u32 * width;
-            let first = index + u32::from(split);
+            let first = Stamp::first_index(index, split);
             for (offset, &command) in commands.iter().enumerate() {
                 (factory.set_data)(d.handle(), command.as_raw() as *mut _).result()?;
                 let query = first + offset as u32;
@@ -387,8 +411,23 @@ mod tests {
                     }),
                 };
                 let outputs = Outputs { source: 10, count };
-                let first = 1300 + u64::from(split) * 100;
+                let first = if split { 1500 } else { 1300 };
                 let end = first + u64::from(count > 1) * 100;
+                // The first split query is diagnostic only. The game interval
+                // must still use the end of the source copy or the end of G1.
+                for (clock, expected) in [
+                    (Clock::Real, if split { 400 } else { 300 }),
+                    (Clock::G1, if split { 500 } else { 300 }),
+                ] {
+                    let fixed = Stamp {
+                        clock: Some(clock),
+                        ..stamp
+                    };
+                    assert_eq!(
+                        fixed.read(&device, None, count).unwrap().unwrap().tick,
+                        expected
+                    );
+                }
                 let ready = Generated {
                     timeline: vk::Semaphore::null(),
                     stamp: Some(stamp),
