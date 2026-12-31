@@ -62,7 +62,7 @@ fn a_late_second_image_can_pause_recovery_but_never_add_delay() {
         ..Batch::default()
     };
     let mut display = Display::default();
-    for i in 0..64 {
+    for i in 0..65 {
         let arrival = at(1_000_000_000 + i * batch.span_ns);
         // G1 slips once. The game returns to its original cadence immediately.
         let now = arrival + if i == 1 { 1_000_000 } else { 0 };
@@ -83,9 +83,12 @@ fn a_late_second_image_can_pause_recovery_but_never_add_delay() {
             assert_eq!(delay, 1_000_000);
         } else if i == 63 {
             // G2's observation follows scheduling. The last miss at 31
-            // still counts at 47. At 63 recovery spans multiple outputs.
+            // still counts at 47. At 63 recovery begins.
             assert!(delay < 1_000_000);
-            assert_eq!(times[2].since(arrival + 2 * step), step / 8);
+            assert!(times[2].since(arrival + 2 * step) > step / 16);
+        } else if i == 64 {
+            assert_eq!(delay, step / 16);
+            assert_eq!(times[2].since(arrival + 2 * step), step / 16);
         }
         display.sent_with_tail(times[2], step, tail);
     }

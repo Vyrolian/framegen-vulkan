@@ -128,7 +128,7 @@ rules! {
     Blocked => ("pacing_admission_correction", 0, 1, 1),
     Hitch => ("pacing_hitch_threshold", 0, 8, 3),
     Calm => ("pacing_delay_memory", 0, 3, 3),
-    Reserve => ("pacing_delay_reserve", 0, 32, 8),
+    Reserve => ("pacing_delay_reserve", 0, 32, 4),
     Decay => ("pacing_delay_decay", 1, 32, 12),
     RecoveryLimit => ("pacing_recovery_limit", 0, 50, 10),
 }

@@ -104,7 +104,7 @@ if FIFO, no restart and free >= span + step: hitched()
 spare = min(spare, free)
 seen += 1
 if seen >= 16 << calm:
-    excess = spare ⊖ step/8;  forget spare;  seen = 0
+    excess = spare ⊖ step/16;  forget spare;  seen = 0
     if hitch is set: excess = min(excess, added);  calm = hitch;  clear hitch
     calm   = min(calm + 1, 3) if exact, else 0
 
