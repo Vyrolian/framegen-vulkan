@@ -39,7 +39,7 @@ fn manual_midpoint_and_early_smoothing_respect_the_original_bounds() {
 }
 
 #[test]
-fn repeated_late_generated_frames_stop_squeezing_the_next_gap() {
+fn a_late_generated_image_keeps_the_next_real_and_batch_on_schedule() {
     use fgvk_policy::{
         resample::{Batch, Display, Ready, Tail},
         Plan, Time,
@@ -84,15 +84,8 @@ fn repeated_late_generated_frames_stop_squeezing_the_next_gap() {
                         tail.observe(due, signal);
                         at = at.max(instant(signal));
                     }
-                    if frame >= 2 {
-                        assert_eq!(at, instant(first + LATE + i as u64 * STEP));
-                        if frame > 2 || i > 0 {
-                            assert_eq!(
-                                at.duration_since(previous.unwrap()).as_nanos(),
-                                STEP as u128
-                            );
-                        }
-                    }
+                    let delay = if i == delayed { LATE } else { 0 };
+                    assert_eq!(at, instant(first + i as u64 * STEP + delay));
                     previous = Some(at);
                     sent = Time::from_ns(at.duration_since(start).as_nanos() as u64);
                 }

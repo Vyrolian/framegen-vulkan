@@ -86,7 +86,7 @@ For a batch without exact output timing, keep the earliest check that found its 
 
 `Display` keeps the outputs of a target rate on one even row of slots, `step` apart. It adds just enough delay for the least favourable batch, and removes what a whole window did not need.
 
-State: `slot` (the clock's reference for the last output, none at first), `spare` (the least slack in this window), `seen` (batches in this window), `calm` (0 to 3), `excess` (delay still to be removed), `work` (time from arrival to finished images), and `pending` (a later image's unconfirmed miss). For [hitches with VSync](#hitches-with-vsync) also `raised`, `added`, `rest` and `hitch`.
+The clock stores `slot` (the last output's scheduled time, initially absent), `spare` (the least slack in this window), `seen` (batches in this window), `calm` (0 to 3), `excess` (delay still to be removed) and `work` (time from arrival to finished images). For [hitches with VSync](#hitches-with-vsync) it also stores `raised`, `added`, `rest` and `hitch`.
 
 ```text
 work     = finished ⊖ arrival     use GPU readiness, else observed readiness or batch end, else now
@@ -135,9 +135,9 @@ Further events:
 
 With [per-image waits](#waiting-for-the-gpu), G1 can be early while G2, G3 or G4 misses its slot. Only a successful wait on a previously unreached value dates an image. Ignore images already finished when checked. A timeout discards the batch's later-image observations. Only the final generation signal can still date the batch end for the GPU predictor.
 
-If the last departure moved the clock, that adjustment takes precedence. Otherwise use the least time from an observed completion to its scheduled slot, floored at zero, to limit both `spare` and any remaining `excess`. Count the largest miss of the batch once. One miss starts a 16-batch confirmation period. If another batch misses within that period, advance the clock's reference time by the smaller miss, at most half a step. Only subsequent batches move later. Applying the correction, moving the clock by more than half a step, restarting or catching up clears the pending miss. Small shifts of G1 can occur every batch with a slightly slower source and still leave a later image short of time. The usual window gives back delay when the later images no longer need it.
+If the last departure moved the clock, that adjustment takes precedence. Otherwise use the least time from an observed completion to its scheduled slot, floored at zero, to limit both `spare` and any remaining `excess`. A late image can pause recovery. Even repeated misses leave future slots unchanged when the final output leaves on time.
 
-At 160 FPS, G1 ready at 1 ms and G2 at 9 ms would leave only 4.5 ms between G2 and the real frame. After two such batches the first slot moves to 2.75 ms, so G2 and the real frame can leave at 9 and 15.25 ms. All three gaps are then 6.25 ms.
+At 160 FPS, if G1 leaves at 1 ms and G2 leaves at 9 ms instead of 7.25 ms, the real frame keeps its 13.5 ms slot. The two gaps are 8 ms and 4.5 ms. The next batch still starts at 19.75 ms if ready.
 
 The longer window of an `exact` source keeps the delay that an occasional long interval needs. Finding it again would cost an uneven output each time.
 
@@ -162,7 +162,7 @@ hitched():       this batch finished a source and a step before its slot, so bat
 
 ## Slots
 
-The [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) scale the early smoothing term after division by the number of outputs, then scale the additional per-image allowance independently. The midpoint estimate uses the selected outlier filter, then applies the strength to the positive difference before limiting it to the configured fraction (at most 1/16 of a slot). At Target FPS the delay reserve is measured in 64ths of a slot, the memory setting limits window doublings and the decay setting replaces the default divisor of 12 for removing excess delay. Disabling late image correction prevents the paired shift while retaining the readiness bound.
+The [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) scale the early smoothing term after division by the number of outputs, then scale the additional per-image allowance independently. The midpoint estimate uses the selected outlier filter, then applies the strength to the positive difference before limiting it to the configured fraction (at most 1/16 of a slot). At Target FPS the delay reserve is measured in 64ths of a slot, the memory setting limits window doublings and the decay setting replaces the default divisor of 12 for removing excess delay.
 
 Target rate times are used as they are. The times of a fixed multiplier go through two corrections. For the previous batch's last output, `slot` is when it was due and `left` when it really left, `n` is the number of outputs.
 

@@ -422,16 +422,12 @@ const RECUR: u8 = WINDOW << CALM;
 #[derive(Default)]
 pub struct Tail {
     spare: Option<u64>,
-    late: u64,
 }
 
 impl Tail {
     pub fn observe(&mut self, slot: Time, ready: Time) {
         let spare = slot.since(ready);
         self.spare = Some(self.spare.map_or(spare, |old| old.min(spare)));
-        // Several late images can have the same cause. Count the largest
-        // shortfall once, even when every image in this batch missed.
-        self.late = self.late.max(ready.since(slot));
     }
 }
 
@@ -455,9 +451,6 @@ pub struct Display {
     hitch: Option<u8>,
     /// From the arrival of a source to its finished batch.
     work: Option<u64>,
-    /// One missed later image needs confirmation from a different batch.
-    /// Remaining source intervals and the size of the miss.
-    pending: Option<(u8, u64)>,
 }
 
 /// One batch as the worker finds it.
@@ -497,19 +490,10 @@ impl Display {
             }
         };
         self.work = Some(work);
-        self.pending = self
-            .pending
-            .and_then(|(left, late)| left.checked_sub(1).map(|left| (left, late)));
         self.rest = self.rest.saturating_sub(1);
         if planned < ready {
             self.excess = 0;
-            let by = ready.since(planned);
-            // A slightly slower source can move G1 every batch. It can
-            // still leave the same later image short of time each time.
-            if by > step / 2 {
-                self.pending = None;
-            }
-            self.moved(by);
+            self.moved(ready.since(planned));
         }
         // The delay must cover the least favourable batch. Shorten it only
         // by what a whole window had to spare.
@@ -576,7 +560,6 @@ impl Display {
 
     /// Real frames alone are catching up. Measure what is left at once.
     pub fn catch_up(&mut self) {
-        self.pending = None;
         self.seen = WINDOW - BRIEF;
         self.calm = 0;
         self.spare = None;
@@ -625,12 +608,11 @@ impl Display {
         self.sent_with_tail(at, step, Tail::default());
     }
 
-    /// A later generated image can miss its slot even when the real frame
-    /// leaves on time. Keep that image's margin in the same window as G1's.
+    /// Later images can limit how much delay we recover. Only a blocked
+    /// final output can move the clock here.
     pub fn sent_with_tail(&mut self, at: Time, step: u64, tail: Tail) {
         let Some(slot) = self.slot else { return };
         if at.since(slot) > step / 2 {
-            self.pending = None;
             self.slot = Some(at);
             self.moved(at.since(slot));
             return;
@@ -638,18 +620,6 @@ impl Display {
         let Some(spare) = tail.spare else { return };
         self.spare = Some(self.spare.map_or(spare, |old| old.min(spare)));
         self.excess = self.excess.min(spare);
-        if self.rules[Rule::Tail] == 0 || tail.late == 0 {
-            return;
-        }
-        if let Some((_, previous)) = self.pending.take() {
-            // Shift only subsequent batches. A single outlier cannot set
-            // the delay, and large stalls already move the real above.
-            let by = previous.min(tail.late).min(step / 2);
-            self.slot = Some(slot + by);
-            self.moved(by);
-        } else {
-            self.pending = Some((WINDOW, tail.late));
-        }
     }
 }
 

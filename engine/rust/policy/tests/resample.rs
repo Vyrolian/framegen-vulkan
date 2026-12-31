@@ -11,7 +11,7 @@ fn at(ns: u64) -> Time {
 }
 
 #[test]
-fn only_recurring_late_images_add_margin_and_surplus_returns() {
+fn repeated_misses_inside_a_batch_do_not_delay_future_batches() {
     let step = 6_250_000;
     let batch = Batch {
         samples: Plan::fixed(3).unwrap(),
@@ -20,12 +20,7 @@ fn only_recurring_late_images_add_margin_and_surplus_returns() {
         real: true,
         ..Batch::default()
     };
-    for (second, restart, expected) in [
-        (1, false, 1_750_000),
-        (16, false, 1_750_000),
-        (17, false, 0),
-        (1, true, 0),
-    ] {
+    for (second, restart) in [(1, false), (16, false), (17, false), (1, true)] {
         let mut display = Display::default();
         for i in 0..96 {
             let arrival = at(1_000_000_000 + i * batch.span_ns);
@@ -45,28 +40,61 @@ fn only_recurring_late_images_add_margin_and_surplus_returns() {
             );
             let mut tail = Tail::default();
             if i == 0 || i == second {
-                // Two late outputs of one source count once. The second
-                // source misses by less, so it only confirms the smaller delay.
                 let miss = if i == 0 { 2_500_000 } else { 1_750_000 };
                 tail.observe(times[1], times[1] + miss);
                 tail.observe(times[2], times[2] + 1_000_000);
             }
-            if i <= second {
-                assert_eq!(times[0], now);
-            } else if i == second + 1 {
-                assert_eq!(times[0], now + expected);
-            } else if i == 95 {
-                assert!(times[0].since(now) <= (step / 8).min(expected));
-            }
+            assert_eq!(times[0], now);
+            assert_eq!(times[3], now + 3 * step);
             display.sent_with_tail(times[3], step, tail);
         }
+    }
+}
+
+#[test]
+fn a_late_second_image_can_pause_recovery_but_never_add_delay() {
+    let step = 6_250_000;
+    let batch = Batch {
+        samples: Plan::fixed(2).unwrap(),
+        step_ns: step,
+        span_ns: 3 * step,
+        real: true,
+        ..Batch::default()
+    };
+    let mut display = Display::default();
+    for i in 0..64 {
+        let arrival = at(1_000_000_000 + i * batch.span_ns);
+        // G1 slips once. The game returns to its original cadence immediately.
+        let now = arrival + if i == 1 { 1_000_000 } else { 0 };
+        let ready = Ready {
+            arrival,
+            now,
+            finished: Some(now),
+            fifo: false,
+        };
+        let times = display.times(ready, &batch);
+        let mut tail = Tail::default();
+        if (16..32).contains(&i) {
+            tail.observe(times[1], times[1] + 500_000);
+        }
+        let delay = times[0].since(arrival);
+        assert!(delay <= 1_000_000);
+        if (1..=32).contains(&i) {
+            assert_eq!(delay, 1_000_000);
+        } else if i == 63 {
+            // G2's observation follows scheduling. The last miss at 31
+            // still counts at 47. At 63 recovery spans multiple outputs.
+            assert!(delay < 1_000_000);
+            assert_eq!(times[2].since(arrival + 2 * step), step / 8);
+        }
+        display.sent_with_tail(times[2], step, tail);
     }
 }
 
 const MS: f64 = 1e6;
 
 #[test]
-fn fifo_can_start_at_g1_and_cover_a_recurring_late_last_image() {
+fn fifo_keeps_the_g1_slot_despite_a_recurring_late_last_image() {
     let step = 6_250_000;
     for generated in 2..=4 {
         for exact in [false, true] {
@@ -90,11 +118,10 @@ fn fifo_can_start_at_g1_and_cover_a_recurring_late_last_image() {
                 };
                 let times = display.times(ready, &batch);
                 // The last generated image needs one extra millisecond.
-                // The existing correction waits for two distinct misses.
                 let last = first + (generated as u64 - 1) * step + 1_000_000;
                 let mut tail = Tail::default();
                 tail.observe(times[generated - 1], last);
-                assert_eq!(times[0], if i < 2 { first } else { first + 1_000_000 });
+                assert_eq!(times[0], first);
                 for pair in times[..batch.outputs()].windows(2) {
                     assert_eq!(pair[1].since(pair[0]), step);
                 }
@@ -105,7 +132,7 @@ fn fifo_can_start_at_g1_and_cover_a_recurring_late_last_image() {
 }
 
 #[test]
-fn small_source_drift_cannot_hide_a_late_second_image() {
+fn small_source_drift_only_delays_the_schedule_by_the_drift() {
     let (step, drift) = (6_250_000, 20_000);
     let batch = Batch {
         samples: Plan::fixed(2).unwrap(),
@@ -126,9 +153,8 @@ fn small_source_drift_cannot_hide_a_late_second_image() {
             fifo: false,
         };
         let times = display.times(ready, &batch);
-        if i >= 2 {
-            assert!(times[1].ns().abs_diff(second.ns()) <= 3 * drift);
-        }
+        assert_eq!(times[0], first);
+        assert_eq!(times[2], first + 2 * step);
         let mut tail = Tail::default();
         tail.observe(times[1], second);
         display.sent_with_tail(times[2], step, tail);

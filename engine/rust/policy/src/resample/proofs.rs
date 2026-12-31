@@ -52,20 +52,20 @@ fn any_display() -> Display {
         rest: any_up_to(RECUR.into()) as u8,
         hitch: kani::any::<bool>().then(|| any_up_to(CALM.into()) as u8),
         work: kani::any::<bool>().then(|| any_time().ns()),
-        pending: kani::any::<bool>().then(|| (any_up_to(WINDOW.into()) as u8, any_time().ns())),
     }
 }
 
-/// Several misses in one batch cannot stack or confirm each other. When
-/// the real frame is already late, its actual departure wins exactly once.
+/// Only a blocked final departure moves the schedule. Earlier outputs
+/// can only limit recovery to the spare time they actually had.
 #[kani::proof]
 #[kani::solver(kissat)]
-fn tail_correction_needs_two_batches_and_is_bounded() {
+fn later_images_can_only_limit_recovery() {
     let mut display = any_display();
     let (slot, sent) = (any_time(), any_time());
     let step = any_between(1_000_000, PAUSE as i64) as u64;
     display.slot = Some(slot);
-    let pending = display.pending;
+    let excess = display.excess;
+    let spare = display.spare;
     let (s1, t1, s2, t2) = (any_time(), any_time(), any_time(), any_time());
     let mut tail = Tail::default();
     tail.observe(s1, t1);
@@ -74,12 +74,11 @@ fn tail_correction_needs_two_batches_and_is_bounded() {
     let next = display.slot.unwrap();
     if sent.since(slot) > step / 2 {
         assert_eq!(next, sent);
-        assert!(display.pending.is_none());
     } else {
-        let late = t1.since(s1).max(t2.since(s2));
-        let previous = pending.map_or(0, |(_, by)| by);
-        assert_eq!(next, slot + late.min(previous).min(step / 2));
-        assert!(next >= slot && next.since(slot) <= step / 2);
+        assert_eq!(next, slot);
+        let margin = s1.since(t1).min(s2.since(t2));
+        assert_eq!(display.excess, excess.min(margin));
+        assert_eq!(display.spare, Some(spare.unwrap_or(margin).min(margin)));
     }
 }
 
@@ -242,22 +241,18 @@ fn bounded_readiness_cannot_stack_slot_delay() {
     assert_eq!(display.slot, Some(times[batch.outputs() - 1]));
 }
 
-/// A later image ready within its own bound can spend at most that slot's
-/// spare time. The previous proof gives the final slot at least as much.
+/// A late image rules out speeding up, even after an early image.
 #[kani::proof]
-fn tail_misses_fit_the_remaining_time() {
-    let (slot, ready, bound) = (any_time(), any_time(), any_time());
-    kani::assume(slot <= bound && ready <= bound);
+fn a_late_image_leaves_no_spare_time() {
+    let (slot, ready) = (any_time(), any_time());
+    kani::assume(ready >= slot);
     let mut tail = Tail {
-        late: any_time().ns(),
         spare: kani::any::<bool>().then(|| any_time().ns()),
     };
-    let old = tail.late;
     tail.observe(slot, ready);
-    assert!(tail.late <= old.max(bound.since(slot)));
+    assert_eq!(tail.spare, Some(0));
 }
 
-/// Complete the induction even when a pending late image is confirmed.
 /// A departure within half a step does not rebase the clock. Larger ones
 /// must themselves meet the bound, since the clock then follows them.
 #[kani::proof]
@@ -270,14 +265,12 @@ fn bounded_departures_and_tails_preserve_the_slot_bound() {
     kani::assume(sent <= bound || sent.since(slot) <= step / 2);
     display.slot = Some(slot);
     let tail = Tail {
-        late: any_up_to(bound.since(slot)),
         spare: kani::any::<bool>().then(|| any_time().ns()),
     };
     display.sent_with_tail(sent, step, tail);
     assert!(display.slot.unwrap() <= bound);
     display.catch_up();
     assert!(display.slot.unwrap() <= bound);
-    assert!(display.pending.is_none());
 }
 
 /// Between measurement windows, an early batch with a recovery budget

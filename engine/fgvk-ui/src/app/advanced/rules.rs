@@ -38,7 +38,6 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
         Carry => ("Rounding error decay", "At a steady game cap, remove this share of the rounding error. Below the cap, keep the remainder so slow frames can earn an extra output. Off always keeps it."),
         Blocked => ("Account for blocked presents", "Avoid counting time blocked behind the previous batch as extra game motion."),
         Hitch => ("Hitch threshold", "Restart the target clock after an interval this many times longer than usual, with a 50 ms minimum. Off retains the 250 ms pause safeguard."),
-        Tail => ("Late image correction", "Compensate for repeated late generated images even if the real frames arrived on time."),
         Calm => ("Maximum delay history", "With exact markers, lengthen the delay measurement window after stable periods. The shortest window is 16 batches."),
         Reserve => ("Delay reserve", "Extra time to retain after measuring how early the least favorable batch was ready."),
         Decay => ("Delay recovery", "Remove this fraction of excess delay per output, subject to the recovery limit for whole batches."),
@@ -94,7 +93,7 @@ fn label(rule: Rule, n: u8) -> String {
         IdleShare => format!("1 in {n}"),
         Response | JitterHistory | GpuHistory | Decay | Carry => format!("1/{n}"),
         Calm => format!("{} batches", 16 << n),
-        Tail | Blocked | ReflexPredict | ReflexLimit | EvenSamples | OwnWait => "On".into(),
+        Blocked | ReflexPredict | ReflexLimit | EvenSamples | OwnWait => "On".into(),
         Confirm => format!("{} frames", u16::from(n) * 16),
     }
 }
@@ -264,7 +263,7 @@ const GROUPS: &[(&str, &[Rule])] = &[
     ),
     (
         "Target FPS · output timing",
-        &[Tail, Calm, Reserve, Decay, RecoveryLimit],
+        &[Calm, Reserve, Decay, RecoveryLimit],
     ),
 ];
 
@@ -406,7 +405,7 @@ mod tests {
             let start = position("Target FPS · simulation · 10 changed");
             let rate = position("Target FPS · rate selection · 3 changed");
             let source = position("Target FPS · source timing · 6 changed");
-            let output = position("Target FPS · output timing · 5 changed");
+            let output = position("Target FPS · output timing · 4 changed");
             for name in simulation
                 .into_iter()
                 .chain(["FGVK controls Reflex sleep", "FGVK driver cap"])

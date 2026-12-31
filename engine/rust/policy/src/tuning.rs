@@ -127,7 +127,6 @@ rules! {
     Carry => ("pacing_carry_decay", 0, 32, 8),
     Blocked => ("pacing_admission_correction", 0, 1, 1),
     Hitch => ("pacing_hitch_threshold", 0, 8, 3),
-    Tail => ("pacing_tail_correction", 0, 1, 1),
     Calm => ("pacing_delay_memory", 0, 3, 3),
     Reserve => ("pacing_delay_reserve", 0, 32, 8),
     Decay => ("pacing_delay_decay", 1, 32, 12),
