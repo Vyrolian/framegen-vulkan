@@ -9,9 +9,15 @@ The path is `FGVK_CONFIG`, or `framegen-vulkan/conf.toml` under the first of `XD
 - `version` must be 2. Unknown keys are ignored. If present, `global` must be a table and `profile` an array of tables. Empty executable suffixes in `active_in` are ignored. An unknown `output_route` counts as `auto`.
 - `dll`, `optical_flow` and `allow_fp16` fall back to the `[global]` table, then to their defaults.
 - A value of a wrong type is an error for numbers and falls back to the default for switches and strings. The optional [pacing keys](../CONFIGURATION-REFERENCE.md#profile-settings) and [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) each fall back to their own default on a wrong type or an out-of-range value.
-- New profiles default to Direct. Only `compatibility = true` selects Copy. A missing or non-boolean `buffer_copy` means Auto. The output choices are `auto`, `compute`, `dmabuf` and `graphics`. Copy queue choices are `auto`, `encode`, `transfer`, `compute` and `graphics`.
+- The default for every profile is Direct. Only `compatibility = true` selects Copy. A missing or non-boolean `buffer_copy` means Auto. The output choices are `auto`, `compute`, `dmabuf` and `graphics`. Copy queue choices are `auto`, `encode`, `transfer`, `compute` and `graphics`.
 - Accepted ranges: `multiplier` 2 to 5, `base_fps_cap` 0 to 1000, `target_output_fps` 0 or 30 to 1000, `flow_scale` 0.25 to 1, `pacing` only `none`. Anything else rejects the whole file.
 - With a target rate the multiplier counts as 5, which is the most that the models can make. The renderer uses only what the target needs. Changing the game FPS limit while a target is active restarts the multiplier search.
+
+## Global settings
+
+`config/src/advanced.rs` selects one table for the settings window, CLI and renderer. It covers `output_route`, `compatibility`, `copy_queue`, the legacy `nvidia_transfer_queue`, `buffer_copy`, [interval and wake settings](../CONFIGURATION-REFERENCE.md#global-renderer-settings) and all [manual pacing rules](../CONFIGURATION-REFERENCE.md#manual-pacing). If any of these keys occurs in `[global]`, that table supplies them all. An absent key takes the factory default. Otherwise the configured default profile supplies the whole set, or the first profile when no default matches. This choice is independent of the selected game or the profile open in the editor.
+
+On the first edit of an older file containing profile-specific choices, the window copies the chosen settings into `[global]` before applying the edit, including a change of default. If only other profiles had choices it records automatic output. Legacy entries remain in place. Restoring Auto for buffer copies cannot reactivate a profile override. An environment-only configuration still uses its own settings.
 
 ## Choosing the profile
 

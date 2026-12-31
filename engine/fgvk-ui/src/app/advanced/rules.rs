@@ -174,7 +174,10 @@ fn simulation(ui: &mut Ui, t: &mut Tuning, capped: bool) {
             "Driver cap and headroom only apply when NVIDIA controls sleep.",
         );
     } else if t.rules[ReflexPredict] != 0 {
-        super::hint(ui, "FGVK needs GPU prediction enabled and no game FPS cap.");
+        super::hint(
+            ui,
+            "FGVK controls sleep only for uncapped games with GPU prediction enabled.",
+        );
     }
     ui.add_enabled_ui(!predict, |ui| row(ui, &mut t.rules, ReflexLimit));
     ui.add_enabled_ui(!predict && t.rules[ReflexLimit] != 0, |ui| {

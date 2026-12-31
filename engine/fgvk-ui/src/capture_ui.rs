@@ -148,7 +148,7 @@ impl Captures {
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
-        egui::CollapsingHeader::new("Log analyzer").show(ui, |ui| {
+        ui.push_id("log-analyzer", |ui| {
             if !self.loaded {
                 self.loaded = true;
                 self.discover();

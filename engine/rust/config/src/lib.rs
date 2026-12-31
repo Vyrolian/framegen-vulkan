@@ -4,6 +4,7 @@
 //! Read-only renderer snapshots. No UI, Vulkan or backend dependencies.
 #![forbid(unsafe_code)]
 
+mod advanced;
 mod identify;
 mod watch;
 
@@ -11,6 +12,7 @@ pub use identify::{Identity, Match, Selection};
 pub use watch::{config_path, Watch};
 
 use fgvk_policy::profile::{CopyMode, Device, Multiplier, Output, Profile, Resources, Startup};
+use fgvk_policy::tuning;
 use std::{fmt, io};
 use toml_edit::{DocumentMut, Item, TableLike};
 
@@ -89,7 +91,11 @@ fn validate(values: Profile<'static>, pacing: &str) -> Result<Profile<'static>, 
     Ok(values)
 }
 
-fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<Entry, Error> {
+fn parse_entry(
+    table: &dyn TableLike,
+    global: Option<&dyn TableLike>,
+    shared: &dyn TableLike,
+) -> Result<Entry, Error> {
     let string = |key: &str| table.get(key).and_then(Item::as_str);
     let flag = |key: &str, fallback| table.get(key).and_then(Item::as_bool).unwrap_or(fallback);
     let legacy = |key: &str, fallback| {
@@ -134,7 +140,11 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
             provisioned: flag("frame_generation_provisioned", true),
             image_compatibility: flag("swapchain_image_count_compatibility", false),
             allow_fp16: legacy("allow_fp16", false),
-            output: match string("output_route").unwrap_or("auto") {
+            output: match shared
+                .get("output_route")
+                .and_then(Item::as_str)
+                .unwrap_or("auto")
+            {
                 "compute" => Output::Compute,
                 "dmabuf" => Output::Dmabuf,
                 "graphics" => Output::Graphics,
@@ -142,18 +152,22 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
                 // settings window shows it as automatic as well.
                 _ => Output::Auto,
             },
-            compatibility: flag("compatibility", false),
-            buffer_copy: table.get("buffer_copy").and_then(|v| v.as_bool()),
-            tuning: fgvk_policy::tuning::Tuning::read(
-                |key| table.get(key)?.as_bool(),
-                |key| table.get(key)?.as_integer(),
-            ),
-            copy_queue: match string("copy_queue") {
+            compatibility: shared
+                .get("compatibility")
+                .and_then(Item::as_bool)
+                .unwrap_or(false),
+            buffer_copy: shared.get("buffer_copy").and_then(Item::as_bool),
+            tuning: advanced::tuning(shared),
+            copy_queue: match shared.get("copy_queue").and_then(Item::as_str) {
                 Some("encode") => CopyMode::Encode,
                 Some("compute") => CopyMode::Compute,
                 Some("transfer") => CopyMode::Transfer,
                 Some("graphics") => CopyMode::Graphics,
-                None if flag("nvidia_transfer_queue", false) => CopyMode::Transfer,
+                None if shared.get("nvidia_transfer_queue").and_then(Item::as_bool)
+                    == Some(true) =>
+                {
+                    CopyMode::Transfer
+                }
                 _ => CopyMode::Auto,
             },
         },
@@ -198,15 +212,17 @@ impl Config {
             .and_then(|g| g.get("default_profile")?.as_str())
             .map(String::from);
         let mut entries = Vec::new();
+        let empty = toml_edit::Table::new();
+        let shared = advanced::source(&document).unwrap_or(&empty);
         if let Some(profiles) = document.get("profile") {
             if let Some(tables) = profiles.as_array_of_tables() {
                 for table in tables {
-                    entries.push(parse_entry(table, global)?);
+                    entries.push(parse_entry(table, global, shared)?);
                 }
             } else if let Some(array) = profiles.as_array() {
                 for value in array {
                     let table = value.as_inline_table().ok_or(Error::Invalid("profile"))?;
-                    entries.push(parse_entry(table, global)?);
+                    entries.push(parse_entry(table, global, shared)?);
                 }
             } else {
                 return Err(Error::Invalid("profile"));

@@ -1,8 +1,8 @@
-//! Per-profile settings applied at the next launch.
+//! Shared output and pacing settings applied at the next launch.
 mod rules;
 use super::{hint, section, App};
 use crate::{
-    config::{CopyQueue, Output, Profile},
+    config::{Advanced, CopyQueue, Output, Settings},
     queues::{Active, Card},
     theme,
     tuning::{name_id, Tuning},
@@ -83,23 +83,17 @@ fn copy_options(ui: &mut Ui, queue: &mut CopyQueue, encode: bool) {
 }
 
 impl App {
-    fn preview_card(
-        &mut self,
-        ui: &mut Ui,
-        profile: &Profile,
-        live: Option<Active>,
-    ) -> Option<Card> {
+    fn preview_card(&mut self, ui: &mut Ui, live: Option<Active>) -> Option<Card> {
         let selection = self.queues.index;
         let Some(cards) = self.queues.poll(ui.ctx()) else {
             hint(ui, "Checking GPU queues…");
             return None;
         };
-        let pinned = profile.gpu.as_deref();
         let default = live
             .and_then(|r| cards.iter().position(|c| c.matches(r.gpu)))
             .unwrap_or(0);
         let mut index = selection.filter(|&i| i < cards.len()).unwrap_or(default);
-        if pinned.is_none() && cards.len() > 1 {
+        if cards.len() > 1 {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Preview GPU");
                 ComboBox::from_id_salt("queue_gpu")
@@ -114,13 +108,8 @@ impl App {
             .response
             .on_hover_text("This preview does not change the GPU used by your game.");
         }
-        let card = if let Some(name) = pinned {
-            cards.iter().find(|c| c.name == name)
-        } else {
-            cards.get(index)
-        }
-        .cloned();
-        if pinned.is_some() || cards.len() <= 1 {
+        let card = cards.get(index).cloned();
+        if cards.len() <= 1 {
             if let Some(card) = &card {
                 hint(ui, &card.name);
             }
@@ -137,16 +126,20 @@ impl App {
         card
     }
 
-    pub(super) fn advanced(&mut self, ui: &mut Ui, profile: &Profile) {
+    pub(super) fn advanced(&mut self, ui: &mut Ui, settings: &Settings) {
+        let shared = &settings.advanced;
         hint(
             ui,
-            "Restart the game to apply changes. Auto previews can change at launch.",
+            "Applies to all game profiles. Restart running games to use changes.",
         );
-        let live = self
-            .live
-            .routes
-            .filter(|v| v.profile == name_id(&profile.key.name));
-        let card = self.preview_card(ui, profile, live);
+        section(ui, "Frame output");
+        let live = self.live.routes.filter(|v| {
+            settings
+                .profiles
+                .iter()
+                .any(|p| v.profile == name_id(&p.key.name))
+        });
+        let card = self.preview_card(ui, live);
         let card = card.as_ref();
         if let Some(r) = live {
             hint(
@@ -160,20 +153,16 @@ impl App {
             );
         }
 
-        let mut copies = profile.compatibility;
+        let mut copies = shared.compatibility;
         generated_options(ui, &mut copies);
-        if copies != profile.compatibility {
-            let result = self.config.set_compatibility(&profile.key, copies);
+        if copies != shared.compatibility {
+            let result = self.config.set_compatibility(copies);
             self.report(result);
         }
         if !copies {
             hint(
                 ui,
-                if profile.optical_flow {
-                    "Direct can use extra display images. Falls back to Copy when needed."
-                } else {
-                    "Direct needs the built-in model. Lossless Scaling uses Copy."
-                },
+                "Direct uses extra display images when available. Lossless Scaling and unsupported paths use Copy.",
             );
         }
 
@@ -183,7 +172,7 @@ impl App {
         let auto_output = active(1)
             .map(|r| r.output)
             .or_else(|| card.map(Card::auto_output));
-        let mut output = profile.output;
+        let mut output = shared.output;
         heading(
             ui,
             "Output",
@@ -191,8 +180,8 @@ impl App {
             active(1).is_some(),
         );
         output_options(ui, &mut output);
-        if output != profile.output {
-            let result = self.config.set_output(&profile.key, output);
+        if output != shared.output {
+            let result = self.config.set_output(output);
             self.report(result);
         }
         if output == Output::Dmabuf {
@@ -223,7 +212,7 @@ impl App {
         });
         let encode =
             card.is_some_and(|c| c.encode) || live.is_some_and(|r| r.copies == CopyQueue::Encode);
-        let mut queue = profile.copy_queue;
+        let mut queue = shared.copy_queue;
         heading(
             ui,
             "Frame copy queue",
@@ -232,8 +221,8 @@ impl App {
         );
         let independent = !matches!(route, Some(Output::Graphics | Output::Dmabuf));
         ui.add_enabled_ui(independent, |ui| copy_options(ui, &mut queue, encode));
-        if queue != profile.copy_queue {
-            let result = self.config.set_copy_queue(&profile.key, queue);
+        if queue != shared.copy_queue {
+            let result = self.config.set_copy_queue(queue);
             self.report(result);
         }
         if !independent {
@@ -258,11 +247,15 @@ impl App {
                 "No dedicated transfer queue detected. Compute is the fallback.",
             );
         }
-        self.buffer_options(ui, profile, card, route, queue, active(4));
-        let mut tuning = profile.tuning;
-        manual_pacing(ui, &mut tuning, profile.base_fps_cap > 0);
-        if tuning != profile.tuning {
-            let result = self.config.set_tuning(&profile.key, tuning);
+        self.buffer_options(ui, shared, card, route, queue, active(4));
+        let mut tuning = shared.tuning;
+        manual_pacing(
+            ui,
+            &mut tuning,
+            settings.profiles.iter().any(|p| p.base_fps_cap > 0),
+        );
+        if tuning != shared.tuning {
+            let result = self.config.set_tuning(tuning);
             self.report(result);
         }
     }
@@ -270,7 +263,7 @@ impl App {
     fn buffer_options(
         &mut self,
         ui: &mut Ui,
-        profile: &Profile,
+        shared: &Advanced,
         card: Option<&Card>,
         route: Option<Output>,
         queue: CopyQueue,
@@ -289,7 +282,7 @@ impl App {
             Some(c.buffer_auto(output, c.copies(output, queue)))
         });
         heading(ui, "Buffer copies", auto.map(enabled), live.is_some());
-        let mut mode = profile.buffer_copy;
+        let mut mode = shared.buffer_copy;
         ui.add_enabled_ui(route != Some(Output::Graphics), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut mode, None, "Auto");
@@ -297,8 +290,8 @@ impl App {
                 ui.selectable_value(&mut mode, Some(false), "Off");
             });
         });
-        if mode != profile.buffer_copy {
-            let result = self.config.set_buffer_copy(&profile.key, mode);
+        if mode != shared.buffer_copy {
+            let result = self.config.set_buffer_copy(mode);
             self.report(result);
         }
         hint(
@@ -332,7 +325,7 @@ fn manual_pacing(ui: &mut Ui, t: &mut Tuning, capped: bool) {
             *t != Tuning::DEFAULT,
             egui::Button::new("Reset pacing to defaults"),
         )
-        .on_hover_text("Restore fixed, Target FPS and manual pacing for this profile. Queue and copy settings stay the same.")
+        .on_hover_text("Restore fixed, Target FPS and manual pacing for all profiles. Queue and copy settings stay the same.")
         .clicked()
     {
         *t = Tuning::DEFAULT;

@@ -110,52 +110,77 @@ fn copy_queue_preserves_legacy_profiles_and_is_independent_of_presentation() {
 }
 
 #[test]
-fn advanced_choices_are_per_profile_and_bounded() {
-    use fgvk_policy::tuning::Tuning;
+fn global_settings_apply_to_every_profile_and_keep_their_own_limits() {
+    use fgvk_policy::tuning::{Rule, Tuning};
     let config = Config::parse(
         "version=2
-        [[profile]]
+        [global]
+        default_profile='A'
+        compatibility=true
         buffer_copy=true
+        copy_queue='encode'
+        output_route='compute'
         cadence_history=2
         midpoint_history=0
         target_wake_history=1
         target_reflex_headroom=0
         target_early_wake=false
         target_late_grace=false
+        pacing_release_margin=22
         [[profile]]
-        cadence_history=-1
-        midpoint_history=33
-        target_wake_history=9
-        target_reflex_headroom=-1
+        name='A'
+        compatibility=false
+        base_fps_cap=75
         [[profile]]
-        cadence_history=0
-        midpoint_history=32
-        buffer_copy=false",
+        name='B'
+        buffer_copy=false
+        output_route='graphics'
+        copy_queue='transfer'
+        pacing_release_margin=10
+        allow_fp16=true",
     )
     .unwrap();
-    let a = config.entries()[0].profile().startup;
-    assert_eq!(a.buffer_copy, Some(true));
-    assert_eq!(
-        a.tuning,
-        Tuning {
-            rules: Default::default(),
-            cadence_history: 2,
-            midpoint_history: 0,
-            history: 1,
-            headroom: 0,
-            early_wake: false,
-            late_grace: false
-        }
-    );
-    let c = config.entries()[2].profile().startup.tuning;
-    assert_eq!((c.cadence_history, c.midpoint_history), (0, 32));
-    let b = config.entries()[1].profile().startup;
-    assert_eq!(b.buffer_copy, None);
-    assert_eq!(b.tuning, Tuning::DEFAULT);
-    assert_eq!(
-        config.entries()[2].profile().startup.buffer_copy,
-        Some(false)
-    );
+    let mut expected = Tuning {
+        rules: Default::default(),
+        cadence_history: 2,
+        midpoint_history: 0,
+        history: 1,
+        headroom: 0,
+        early_wake: false,
+        late_grace: false,
+    };
+    expected.rules.set(Rule::Margin, 22);
+    for entry in config.entries() {
+        let start = entry.profile().startup;
+        assert!(start.compatibility);
+        assert_eq!(start.buffer_copy, Some(true));
+        assert_eq!(start.output, Output::Compute);
+        assert_eq!(start.copy_queue, CopyMode::Encode);
+        assert_eq!(start.tuning, expected);
+    }
+    assert_eq!(config.entries()[0].profile().base_fps_cap, 75);
+    assert_eq!(config.entries()[1].profile().base_fps_cap, 0);
+    assert!(config.entries()[1].profile().startup.allow_fp16);
+    assert!(!config.entries()[0].profile().startup.allow_fp16);
+}
+
+#[test]
+fn shared_settings_handle_bounds_and_legacy_inline_profiles() {
+    use fgvk_policy::tuning::Tuning;
+    let invalid = Config::parse("version=2\n[global]\ncadence_history=-1\nmidpoint_history=33\ntarget_wake_history=9\ntarget_reflex_headroom=-1\n[[profile]]\nbuffer_copy=true").unwrap();
+    let start = invalid.entries()[0].profile().startup;
+    assert_eq!(start.tuning, Tuning::DEFAULT);
+    assert_eq!(start.buffer_copy, None);
+    let config = Config::parse("version=2\nglobal={default_profile='B'}\nprofile=[{name='A'}, {name='B',cadence_history=0,midpoint_history=32,buffer_copy=false,copy_queue='transfer'}]").unwrap();
+    for entry in config.entries() {
+        let start = entry.profile().startup;
+        assert_eq!(
+            (start.tuning.cadence_history, start.tuning.midpoint_history),
+            (0, 32)
+        );
+        assert_eq!(start.buffer_copy, Some(false));
+        assert_eq!(start.copy_queue, CopyMode::Transfer);
+    }
 }
 
 #[test]

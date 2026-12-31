@@ -111,7 +111,7 @@ python3 engine/scripts/analyze-pacing-profile.py /tmp/framegen-vulkan-pacing.txt
 
 The report keeps process/context streams separate and rejects malformed or unsupported windows. Add `--skip-seconds 15` to exclude the first 15 seconds of recorded windows when comparing warmed gameplay. Do not silently omit loading when investigating startup hitches. Session, wrap and capture-gap records remain in the capture for evidence review.
 
-Turn on **Live readings** in the **Live** section of the `fgvk` settings window and start the game through `fgvk`. For other launchers, set `FGVK_LIVE_READINGS=1` before starting the game. The window refreshes once a second from a bounded, private snapshot in the shared memory filesystem, with the login runtime directory as a fallback. Saved captures have their own switches under **Logging**.
+Turn on **Live readings** under **Log analyzer → Live readings** in `fgvk` and start the game through `fgvk`. For other launchers, set `FGVK_LIVE_READINGS=1` before starting the game. The window refreshes once a second from a bounded, private snapshot in the shared memory filesystem, with the login runtime directory as a fallback. Saved captures have their own switches under **Logging**.
 
 Compare **Session** and **Last 5 s** in the Live panel. A new swapchain or a change in frame generation, including switching Off, resets the readings. The renderer collects the session even when the settings window is closed. An em dash means the measurement is unavailable for that period.
 
@@ -127,7 +127,7 @@ For NVIDIA compute presentation, compare `copy_family` and `present_family` in t
 
 ### Log analyzer
 
-Expand **Log analyzer** under **Logging** to read a saved log. Displayed FPS, midpoint error, gaps and latency need **On-screen times**, and GPU copy times need **GPU cost**, both under **Extra logging options**.
+Open **Log analyzer → Saved logs** to read a saved log. Displayed FPS, midpoint error, gaps and latency need **On-screen times**, and GPU copy times need **GPU cost**, both under **Extra logging options**.
 
 The chart covers the whole log. Drag in it to select a period, or set the start and end in seconds from the first frame. **Zoom in** fills the chart with the selection. FPS show displayed and game frames, the other charts the median and the longest value of each part. Very few extreme parts, such as a loading screen, may lie above the scale. **Copy** puts the table on the clipboard as Markdown.
 

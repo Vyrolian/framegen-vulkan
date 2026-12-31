@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 //! Startup settings shared by the profile reader and the settings window.
-//! Only the selected profile supplies values. No clocks or driver calls here.
+//! All profiles share these values. No clocks or driver calls here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tuning {
     pub rules: Rules,

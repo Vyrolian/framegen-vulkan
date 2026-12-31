@@ -7,7 +7,7 @@ impl App {
     /// Theme and Catppuccin accent, saved in `ui.toml`. A change applies at once.
     pub(super) fn appearance(&mut self, ui: &mut Ui) {
         let palette = theme::current(ui.ctx());
-        section(ui, "Appearance");
+        section(ui, "Color scheme");
 
         let mut index = self.themes.selected();
         let mut accent = self.themes.accent();

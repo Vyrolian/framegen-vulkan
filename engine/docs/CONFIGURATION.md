@@ -39,7 +39,7 @@ Sleet works at every resolution and in HDR, directly on the game's own pictures.
 
 Run `~/.local/bin/fgvk` with no arguments to open the settings window. A second settings invocation exits if the window is already open. You can still launch games with `fgvk <command>`. The window edits `~/.config/framegen-vulkan/conf.toml`, keeps its comments, and writes the file atomically. If the file is invalid, the window shows the problem and leaves the file unchanged. Changes made in a text editor appear in the window while it is open.
 
-The window has these controls:
+The sidebar opens **Game profiles**, **Global settings**, **Log analyzer** and **Themes**. Use **Game profiles** to assign games and set frame generation, the game FPS limit, Lossless Scaling and precision. One profile can cover several games.
 
 | Control | What it sets |
 | --- | --- |
@@ -64,7 +64,7 @@ Target FPS favors even real-frame spacing. With a target of 170 and a game limit
 
 ### Advanced options
 
-Expand **Advanced** below **Precision**. Changes apply to the selected profile on the next launch. **Current auto** previews each automatic choice for the selected GPU, even if you have chosen a manual setting. On systems with several GPUs, **Preview GPU** changes only the preview. Games may claim queues or use surfaces that require a fallback. Enable **Live readings** before launch to see the running profile's actual output, copy queue and buffer use. A live label marks automatic choices reported by the renderer.
+Open **Global settings** in the sidebar. Changes apply to all games on their next launch. **Current auto** previews each automatic choice for the selected GPU, even if you have chosen a manual setting. On systems with several GPUs, **Preview GPU** changes only the preview. Games may claim queues or use surfaces that require a fallback. Enable **Live readings** before launch to see the running profile's actual output, copy queue and buffer use. A live label marks automatic choices reported by the renderer.
 
 **Generated frames** defaults to **Direct**. The built-in model draws the first generated frame straight into a free screen image when possible. This can require up to three extra images. Later generated frames and unsupported paths still use copies. Choose **Copy** to draw every generated frame into a separate image and then copy it to the screen. Existing saved choices stay in effect.
 
@@ -74,7 +74,7 @@ Expand **Advanced** below **Precision**. Changes apply to the selected profile o
 
 **Buffer copies** controls the intermediate GPU buffer for worker copies. **Auto** uses it on proprietary NVIDIA when the worker copies on compute, including DMA-BUF. Auto skips it on separate Encode and Transfer queues and on other drivers. **On** forces the extra step and **Off** copies directly between images. Graphics output, real copies on the game's queue and frames drawn directly into screen images bypass this setting.
 
-Under **Advanced → Manual pacing**, expand a group to adjust its [individual controls](CONFIGURATION-REFERENCE.md#manual-pacing). You can edit both fixed and Target FPS settings regardless of the current mode. Switching modes keeps each mode’s values. Hover over a control to see its effect. A changed group shows a count. Each changed control has its own Reset button.
+Under **Global settings → Manual pacing**, expand a group to adjust its [individual controls](CONFIGURATION-REFERENCE.md#manual-pacing). You can edit both fixed and Target FPS settings regardless of the current mode. Switching modes keeps each mode’s values. Hover over a control to see its effect. A changed group shows a count. Each changed control has its own Reset button.
 
 **Fixed spacing** applies to fixed 2× through 5×. **Frame interval history** sets how many recent frame intervals to use when estimating the next one. **Midpoint correction** uses recent presentation durations for real and generated frames separately to center generated frames. Choose **Off** to disable that adjustment. Each history accepts Off or 1 to 32 samples and defaults to four. One uses the latest measurement without averaging. With frame interval history off, only the effective game or display cap provides spacing. With no cap, outputs may arrive together. A long history smooths noise but can lag behind changes in the game.
 
@@ -94,13 +94,13 @@ With VSync enabled, the requested target still applies up to the detected refres
 
 Under **Target FPS · simulation**, **Compensate for simulation start delay** shortens a long wait after missing a slot to allow time for the game to begin simulation. **Allow extra time for late wakes** lets the game continue immediately just past the normal cutoff when recent simulation starts leave enough room. Both use **Wake history** and require exact simulation markers, no game FPS limit and a non-FIFO output.
 
-**FGVK controls Reflex sleep** defaults to On. With GPU prediction enabled, eligible uncapped Target FPS sessions use FGVK’s predicted wake time. Turn it off to leave the sleep to NVIDIA. **FGVK driver cap** and **Reflex headroom** apply only while NVIDIA controls sleep. The panel dims both when the profile selects FGVK timing and dims headroom whenever the additional driver cap is off. Saved driver settings remain available for fallback. Headroom raises the driver cap by the selected percentage while the display target stays the same.
+**FGVK controls Reflex sleep** defaults to On. With GPU prediction enabled, eligible uncapped Target FPS sessions use FGVK’s predicted wake time. Turn it off to leave the sleep to NVIDIA. **FGVK driver cap** and **Reflex headroom** apply only while NVIDIA controls sleep. The panel dims both when FGVK timing is enabled and no profile has a game FPS cap and dims headroom whenever the additional driver cap is off. Saved driver settings remain available for fallback. Headroom raises the driver cap by the selected percentage while the display target stays the same.
 
-**Reset pacing to defaults** restores the manual controls, both four-sample histories, both wake switches, eight frames of wake history and 8% headroom for this profile alone. It leaves all output and copy choices intact.
+**Reset pacing to defaults** restores the manual controls, both four-sample histories, both wake switches, eight frames of wake history and 8% headroom for every profile. It leaves all output and copy choices intact.
 
 ## Themes
 
-The Appearance section at the bottom of the settings window chooses the colours. A change applies at once and is saved to `~/.config/framegen-vulkan/ui.toml` as `theme = "…"` and `catppuccin_accent = "…"`. That file is separate from `conf.toml`, which the layer reads, so the theme choice never reaches the layer. Built-in themes are the four Catppuccin flavours (Mocha is the default; Latte, Frappé and Macchiato are the others), Dracula, Nord, Gruvbox Dark, Tokyo Night, Solarized Dark and Solarized Light. The built-in palettes follow each theme's public colour specification.
+Choose colours on the **Themes** page. A change applies at once and is saved to `~/.config/framegen-vulkan/ui.toml` as `theme = "…"` and `catppuccin_accent = "…"`. That file is separate from `conf.toml`, which the layer reads, so the theme choice never reaches the layer. Built-in themes are the four Catppuccin flavours (Mocha is the default; Latte, Frappé and Macchiato are the others), Dracula, Nord, Gruvbox Dark, Tokyo Night, Solarized Dark and Solarized Light. The built-in palettes follow each theme's public colour specification.
 
 The Accent list appears while a Catppuccin theme is selected and its file does not set an accent. It offers the fourteen Catppuccin accents, and the default is Blue. A theme file's `catppuccin_accent` or `accent` key takes precedence over the list. Error and success colours stay red and green whatever accent is chosen.
 
@@ -132,20 +132,22 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 | `flow_scale` | 25–100% motion-estimation resolution; lower saves GPU work at a quality cost. |
 | `performance_mode = true` | Uses the lighter Frame Generation model, which reduces GPU work with potentially more artifacts. |
 | `allow_fp16` (restart) | FP16 for supported Frame Generation models; `false` uses FP32. |
-| `output_route` (restart) | `auto`, `compute`, `dmabuf` or `graphics`. See [Advanced options](#advanced-options). |
 | `dll` | Path required by the Lossless backend, only with `optical_flow = false`. |
 | `gpu` (restart) | Optional GPU name, vendor/device ID, or PCI bus ID. Multi-GPU Frame Generation is unsupported. |
+| `swapchain_image_count_compatibility` (restart) | Leaves the game its own swapchain, so there are no generated frames. Only to find out whether a problem comes from the renderer's swapchain. |
 
-## Advanced profile settings
+## Global renderer settings
+
+Output, frame copies and manual pacing apply to every profile. Save these keys under `[global]`. If an older file has no global settings for these controls, the default profile supplies the initial values for all games. If the default is missing, the first profile supplies them. The settings window saves that choice under `[global]` on the next edit to `conf.toml` and keeps the old entries for reference. Once any of these keys is global, missing keys use their factory defaults.
 
 | Setting | What it does |
 | --- | --- |
+| `output_route` (restart) | `auto`, `compute`, `dmabuf` or `graphics`. See [Advanced options](#advanced-options). |
 | `compatibility = true` (restart) | Copies every generated frame. Set to `false` for Direct. |
 | `copy_queue` (restart) | `auto`, `encode`, `transfer`, `compute` or `graphics` for copies with compute presentation. |
 | `buffer_copy` (restart) | Force worker buffering with `true`, bypass it with `false` or omit for Auto. |
-| Manual pacing (restart) | See [profile keys and ranges](CONFIGURATION-REFERENCE.md#profile-settings). |
+| Manual pacing (restart) | See [global keys and ranges](CONFIGURATION-REFERENCE.md#manual-pacing). |
 | `copy_queue = "graphics"` (restart) | Copies real frames on the game's graphics queue. The game's own rendering cannot delay them there, but they can cost some FPS. Uses up to 8 screen images. |
-| `swapchain_image_count_compatibility` (restart) | Leaves the game its own swapchain, so there are no generated frames. Only to find out whether a problem comes from the renderer's swapchain. |
 
 Keep the defaults unless a game needs a change.
 
@@ -194,11 +196,11 @@ log_gpu_cost = 0
 - `log_wayland` enables the trace with compositor presentation feedback through `FGVK_PACING_PROFILE_WAYLAND=1`.
 - `log_gpu_cost` enables the trace with GPU timestamps for the source copy, first generated image and output copies through `FGVK_PACING_PROFILE_GPU_SPLIT=1`.
 
-Enable **Live readings** under **Live** before starting a game. **Session** and **Last 5 s** compare game and displayed FPS, frame timing, real-frame latency, GPU copy time, lost frames and direct scanout. The panel retains the game's requested mode and the real and generated output modes. Timing rows show the median, p95 and p99. Hover over a row for its definition.
+Enable **Live readings** under **Log analyzer → Live readings** before starting a game. **Session** and **Last 5 s** compare game and displayed FPS, frame timing, real-frame latency, GPU copy time, lost frames and direct scanout. The panel retains the game's requested mode and the real and generated output modes. Timing rows show the median, p95 and p99. Hover over a row for its definition.
 
 On native Wayland, a real frame's latency starts at its Reflex simulation marker when available or its Vulkan present call otherwise. A dash means no valid samples. GPU copy timings use supported output queues and do not require a saved log. A new swapchain or a change in frame-generation mode starts fresh readings. See [Collect diagnostics](COLLECT_DIAGNOSTICS.md#lightweight-minecraft-pacing-capture) for the measurement details.
 
-The logging switches default to 0 and take only 0 or 1. Enable **Pacing log** under **Logging** in `fgvk`, then restart the game. **Log analyzer** opens the most recent log when expanded. Choose another log or enter a file path to inspect it. A chart shows FPS, latency, frame gaps, midpoint error or the Reflex hold over time. Drag in it to select a period, such as a benchmark, or enter its start and end. The table below has the rows of the live readings for the whole log and for the selection, and [some more](COLLECT_DIAGNOSTICS.md#log-analyzer). Logs from before 2.0.0 get a report for each stretch of matching settings instead. Logs are saved in `~/fgvk-logs`, with `${TMPDIR:-/tmp}` as the fallback. Values explicitly set in the game's launch options take priority over the corresponding switches.
+The logging switches default to 0 and take only 0 or 1. Enable **Pacing log** under **Log analyzer → Logging** in `fgvk`, then restart the game. **Log analyzer → Saved logs** opens the most recent log on the first visit. Choose another log or enter a file path to inspect it. A chart shows FPS, latency, frame gaps, midpoint error or the Reflex hold over time. Drag in it to select a period, such as a benchmark, or enter its start and end. The table below has the rows of the live readings for the whole log and for the selection, and [some more](COLLECT_DIAGNOSTICS.md#log-analyzer). Logs from before 2.0.0 get a report for each stretch of matching settings instead. Logs are saved in `~/fgvk-logs`, with `${TMPDIR:-/tmp}` as the fallback. Values explicitly set in the game's launch options take priority over the corresponding switches.
 
 The retired `log_present` key from earlier builds is still accepted (0 or 1, no duplicates) and ignored; framegen-vulkan does not write it.
 

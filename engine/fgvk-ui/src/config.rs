@@ -184,21 +184,26 @@ pub struct Profile {
     /// What Target FPS returns to when it is chosen again.
     pub last_target: i64,
     pub performance_mode: bool,
-    pub output: Output,
-    /// Copies every frame instead of generating some in the screen image.
-    pub compatibility: bool,
-    pub copy_queue: CopyQueue,
-    pub gpu: Option<String>,
-    pub buffer_copy: Option<bool>,
-    pub tuning: crate::tuning::Tuning,
     pub dll: Option<String>,
     pub allow_fp16: bool,
     pub optical_flow: bool,
 }
 
+/// Startup settings shared by every game, even before a profile is selected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Advanced {
+    pub output: Output,
+    /// Copies every frame instead of generating some in the screen image.
+    pub compatibility: bool,
+    pub copy_queue: CopyQueue,
+    pub buffer_copy: Option<bool>,
+    pub tuning: crate::tuning::Tuning,
+}
+
 /// Typed snapshot of the parts of the file the window edits.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    pub advanced: Advanced,
     pub profiles: Vec<Profile>,
     pub default_profile: Option<String>,
 }
@@ -278,6 +283,9 @@ impl Config {
             Document::Invalid(message) => ConfigView::Invalid(message.clone()),
             Document::Ready(doc) => ConfigView::Ready(Settings {
                 profiles: read_profiles(doc),
+                advanced: crate::advanced::source(doc)
+                    .map(read_advanced)
+                    .unwrap_or_default(),
                 default_profile: read_default_profile(doc).map(str::to_owned),
             }),
         }
@@ -469,26 +477,39 @@ impl Config {
         })
     }
 
-    pub fn set_output(&mut self, key: &ProfileKey, value: Output) -> Result<(), String> {
-        self.edit_profile(key, |table| {
+    fn edit_global(&mut self, update: impl FnOnce(&mut dyn TableLike)) -> Result<(), String> {
+        self.edit(|doc| {
+            let table = global_mut(doc).ok_or("Invalid global settings")?;
+            update(table);
+            // Returning the last explicit buffer preference to Auto must
+            // not re-activate a legacy profile's queue or pacing settings.
+            if !crate::advanced::keys().any(|key| table.contains_key(key)) {
+                set_value(table, "output_route", Value::from("auto"));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_output(&mut self, value: Output) -> Result<(), String> {
+        self.edit_global(|table| {
             set_value(table, "output_route", Value::from(value.setting()));
         })
     }
 
-    pub fn set_compatibility(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
-        self.edit_profile(key, |table| {
+    pub fn set_compatibility(&mut self, value: bool) -> Result<(), String> {
+        self.edit_global(|table| {
             set_value(table, "compatibility", Value::from(value));
         })
     }
 
-    pub fn set_copy_queue(&mut self, key: &ProfileKey, queue: CopyQueue) -> Result<(), String> {
-        self.edit_profile(key, |table| {
+    pub fn set_copy_queue(&mut self, queue: CopyQueue) -> Result<(), String> {
+        self.edit_global(|table| {
             set_value(table, "copy_queue", Value::from(queue.setting()));
         })
     }
 
-    pub fn set_buffer_copy(&mut self, key: &ProfileKey, mode: Option<bool>) -> Result<(), String> {
-        self.edit_profile(key, |table| {
+    pub fn set_buffer_copy(&mut self, mode: Option<bool>) -> Result<(), String> {
+        self.edit_global(|table| {
             if let Some(value) = mode {
                 set_value(table, "buffer_copy", Value::from(value));
             } else {
@@ -497,12 +518,8 @@ impl Config {
         })
     }
 
-    pub fn set_tuning(
-        &mut self,
-        key: &ProfileKey,
-        tuning: crate::tuning::Tuning,
-    ) -> Result<(), String> {
-        self.edit_profile(key, |table| {
+    pub fn set_tuning(&mut self, tuning: crate::tuning::Tuning) -> Result<(), String> {
+        self.edit_global(|table| {
             for &rule in crate::tuning::Rule::ALL {
                 let (key, _, _, default) = rule.spec();
                 let value = tuning.rules[rule];
@@ -575,6 +592,7 @@ impl Config {
         let mut doc = parse_document(&text).map_err(|message| {
             format!("{}: {message}. The file was not changed.", path.display())
         })?;
+        preserve_legacy_settings(&mut doc);
         let result = change(&mut doc)?;
         write_atomically(path, &doc.to_string())
             .map_err(|error| format!("Cannot save {}: {error}", path.display()))?;
@@ -681,6 +699,60 @@ fn new_profile(name: &str) -> Table {
     table
 }
 
+/// Preserve the original default's choices before any edit can change the
+/// default or the profile order. Leave old keys and their comments intact.
+fn preserve_legacy_settings(doc: &mut DocumentMut) {
+    let Some(source) = crate::advanced::legacy(doc) else {
+        return;
+    };
+    let values: Vec<_> = crate::advanced::keys()
+        .filter_map(|key| {
+            let v = source.get(key)?.as_value()?;
+            let mut v = v.clone();
+            v.decor_mut().clear();
+            Some((key, v))
+        })
+        .collect();
+    if values.is_empty()
+        && !profiles_ref(doc)
+            .into_iter()
+            .flatten()
+            .any(|profile| crate::advanced::keys().any(|key| profile.contains_key(key)))
+    {
+        return;
+    }
+    if let Some(global) = global_mut(doc) {
+        if values.is_empty() {
+            set_value(global, "output_route", Value::from("auto"));
+        }
+        for (key, value) in values {
+            set_value(global, key, value);
+        }
+    }
+}
+
+fn read_advanced(table: &dyn TableLike) -> Advanced {
+    Advanced {
+        output: Output::from_setting(table.get("output_route").and_then(Item::as_str)),
+        compatibility: table
+            .get("compatibility")
+            .and_then(Item::as_bool)
+            .unwrap_or(false),
+        buffer_copy: table.get("buffer_copy").and_then(Item::as_bool),
+        tuning: crate::advanced::tuning(table),
+        copy_queue: match table.get("copy_queue").and_then(Item::as_str) {
+            Some("encode") => CopyQueue::Encode,
+            Some("compute") => CopyQueue::Compute,
+            Some("transfer") => CopyQueue::Transfer,
+            Some("graphics") => CopyQueue::Graphics,
+            None if table.get("nvidia_transfer_queue").and_then(Item::as_bool) == Some(true) => {
+                CopyQueue::Transfer
+            }
+            _ => CopyQueue::Auto,
+        },
+    }
+}
+
 fn read_profiles(doc: &DocumentMut) -> Vec<Profile> {
     let legacy = doc.get("global").and_then(Item::as_table_like);
     profiles_ref(doc)
@@ -723,31 +795,6 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
             .get("performance_mode")
             .and_then(Item::as_bool)
             .unwrap_or(DEFAULT_PERFORMANCE_MODE),
-        output: Output::from_setting(table.get("output_route").and_then(Item::as_str)),
-        compatibility: table
-            .get("compatibility")
-            .and_then(Item::as_bool)
-            .unwrap_or(false),
-        gpu: table
-            .get("gpu")
-            .and_then(Item::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        buffer_copy: table.get("buffer_copy").and_then(Item::as_bool),
-        tuning: crate::tuning::Tuning::read(
-            |key| table.get(key)?.as_bool(),
-            |key| table.get(key)?.as_integer(),
-        ),
-        copy_queue: match table.get("copy_queue").and_then(Item::as_str) {
-            Some("encode") => CopyQueue::Encode,
-            Some("compute") => CopyQueue::Compute,
-            Some("transfer") => CopyQueue::Transfer,
-            Some("graphics") => CopyQueue::Graphics,
-            None if table.get("nvidia_transfer_queue").and_then(Item::as_bool) == Some(true) => {
-                CopyQueue::Transfer
-            }
-            _ => CopyQueue::Auto,
-        },
         dll: table
             .get("dll")
             .and_then(Item::as_str)
@@ -1404,22 +1451,38 @@ mod tests {
     }
 
     #[test]
-    fn output_routes_replace_each_other_and_stay_per_profile() {
-        let dir = temp_dir("output-route");
-        let path = dir.join(FILE_NAME);
-        let text = "version = 2\n[[profile]]\nname = 'Alpha'\n[[profile]]\nname = 'Beta'\noutput_route = 'graphics'\n";
-        fs::write(&path, text).expect("write fixture");
+    fn global_controls_work_without_profiles_and_auto_cannot_revive_old_values() {
+        let path = temp_dir("global-auto").join(FILE_NAME);
+        std::fs::write(&path, "version=2\n").unwrap();
         let mut config = Config::open(Ok(path.clone()));
-        let alpha = key(0, "Alpha");
-        assert_eq!(ready(&config).profiles[0].output, Output::Auto);
+        config.set_buffer_copy(Some(false)).unwrap();
+        assert_eq!(ready(&config).advanced.buffer_copy, Some(false));
+        assert!(ready(&config).profiles.is_empty());
+        std::fs::write(&path, "version=2\n[global]\nbuffer_copy=true\n[[profile]]\nname='A'\ncopy_queue='graphics'\nbuffer_copy=false\n").unwrap();
+        config.set_buffer_copy(None).unwrap();
+        assert_eq!(ready(&config).advanced, Advanced::default());
+        assert!(std::fs::read_to_string(path)
+            .unwrap()
+            .contains("copy_queue='graphics'"));
+    }
+
+    #[test]
+    fn global_output_ignores_legacy_overrides_and_survives_default_changes() {
+        let path = temp_dir("output-route").join(FILE_NAME);
+        let text = "version = 2\n[[profile]]\nname = 'Alpha'\n[[profile]]\nname = 'Beta'\noutput_route = 'graphics' # old override\n";
+        fs::write(&path, text).unwrap();
+        let mut config = Config::open(Ok(path.clone()));
+        assert_eq!(ready(&config).advanced.output, Output::Auto);
+        config.set_default_profile(&key(1, "Beta"), true).unwrap();
+        assert_eq!(ready(&config).advanced.output, Output::Auto);
         for route in [Output::Dmabuf, Output::Graphics, Output::Auto] {
-            config.set_output(&alpha, route).expect("save route");
+            config.set_output(route).unwrap();
             let settings = ready(&Config::open(Ok(path.clone())));
-            assert_eq!(settings.profiles[0].output, route);
-            assert_eq!(settings.profiles[1].output, Output::Graphics);
+            assert_eq!(settings.advanced.output, route);
         }
-        let saved = fs::read_to_string(&path).expect("read saved file");
+        let saved = fs::read_to_string(&path).unwrap();
         assert_eq!(saved.matches("output_route").count(), 2, "{saved}");
+        assert!(saved.contains("output_route = 'graphics' # old override"));
     }
 
     #[test]
@@ -1444,8 +1507,8 @@ mod tests {
         let path = temp_dir("advanced").join(FILE_NAME);
         let mut config = Config::open(Ok(path.clone()));
         config.create_default().unwrap();
-        let other = config.add_profile("Second", None).unwrap();
-        assert!(ready(&config).profiles.iter().all(|p| !p.compatibility));
+        config.add_profile("Second", None).unwrap();
+        assert!(!ready(&config).advanced.compatibility);
         let mut custom = Tuning {
             rules: Default::default(),
             cadence_history: 32,
@@ -1461,21 +1524,20 @@ mod tests {
                 .rules
                 .set(rule, if default == min { max } else { min });
         }
-        config.set_compatibility(&other, true).unwrap();
-        config.set_tuning(&other, custom).unwrap();
-        config.set_output(&other, Output::Compute).unwrap();
-        config.set_copy_queue(&other, CopyQueue::Encode).unwrap();
+        config.set_compatibility(true).unwrap();
+        config.set_tuning(custom).unwrap();
+        config.set_output(Output::Compute).unwrap();
+        config.set_copy_queue(CopyQueue::Encode).unwrap();
         for mode in [Some(false), None, Some(true)] {
-            config.set_buffer_copy(&other, mode).unwrap();
+            config.set_buffer_copy(mode).unwrap();
             let saved = ready(&Config::open(Ok(path.clone())));
-            assert_eq!(saved.profiles[1].buffer_copy, mode);
-            assert_eq!(saved.profiles[1].tuning, custom);
-            assert_eq!(saved.profiles[0].tuning, Tuning::DEFAULT);
-            assert_eq!(saved.profiles[0].buffer_copy, None);
+            assert_eq!(saved.advanced.buffer_copy, mode);
+            assert_eq!(saved.advanced.tuning, custom);
+            assert_eq!(saved.profiles.len(), 2);
         }
-        config.set_tuning(&other, Tuning::DEFAULT).unwrap();
+        config.set_tuning(Tuning::DEFAULT).unwrap();
         let settings = ready(&config);
-        let p = &settings.profiles[1];
+        let p = &settings.advanced;
         assert_eq!(p.tuning, Tuning::DEFAULT);
         assert!(p.compatibility);
         assert_eq!(p.output, Output::Compute);
@@ -1490,28 +1552,25 @@ mod tests {
         let text = "version = 2\n[[profile]]\nname = 'Alpha'\n[[profile]]\nname = 'Beta'\noutput_route = 'graphics'\n";
         fs::write(&path, text).expect("write fixture");
         let mut config = Config::open(Ok(path.clone()));
-        assert!(ready(&config).profiles.iter().all(|p| !p.compatibility));
+        assert!(!ready(&config).advanced.compatibility);
         for on in [true, false] {
-            config
-                .set_compatibility(&key(1, "Beta"), on)
-                .expect("save compatibility");
+            config.set_compatibility(on).expect("save compatibility");
             let settings = ready(&Config::open(Ok(path.clone())));
-            assert!(!settings.profiles[0].compatibility);
-            assert_eq!(settings.profiles[1].compatibility, on);
-            assert_eq!(settings.profiles[1].output, Output::Graphics);
+            assert_eq!(settings.advanced.compatibility, on);
+            assert_eq!(settings.advanced.output, Output::Auto);
         }
     }
 
     #[test]
-    fn copy_queue_reads_old_profiles_and_changes_only_the_selected_profile() {
+    fn legacy_default_queue_seeds_shared_settings_on_the_first_edit() {
         let path = temp_dir("transfer-queue").join(FILE_NAME);
         fs::write(
             &path,
-            "version=2\n[[profile]]\nname='A'\n[[profile]]\nname='B'\ncompatibility=true\nnvidia_transfer_queue=true\n",
+            "version=2\n[global]\ndefault_profile='B'\n[[profile]]\nname='A'\n[[profile]]\nname='B'\ncompatibility=true\nnvidia_transfer_queue=true\n",
         )
         .unwrap();
         let mut config = Config::open(Ok(path.clone()));
-        assert_eq!(ready(&config).profiles[1].copy_queue, CopyQueue::Transfer);
+        assert_eq!(ready(&config).advanced.copy_queue, CopyQueue::Transfer);
         for choice in [
             CopyQueue::Encode,
             CopyQueue::Compute,
@@ -1519,12 +1578,11 @@ mod tests {
             CopyQueue::Graphics,
             CopyQueue::Auto,
         ] {
-            config.set_copy_queue(&key(1, "B"), choice).unwrap();
+            config.set_copy_queue(choice).unwrap();
             let settings = ready(&Config::open(Ok(path.clone())));
-            assert_eq!(settings.profiles[0].copy_queue, CopyQueue::Auto);
-            assert_eq!(settings.profiles[1].copy_queue, choice);
-            assert!(settings.profiles[1].compatibility);
-            assert_eq!(settings.profiles[1].output, Output::Auto);
+            assert_eq!(settings.advanced.copy_queue, choice);
+            assert!(settings.advanced.compatibility);
+            assert_eq!(settings.advanced.output, Output::Auto);
         }
     }
 

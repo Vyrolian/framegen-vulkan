@@ -1,5 +1,7 @@
 //! fgvk: a small settings window for framegen-vulkan frame generation profiles.
 
+#[path = "../../rust/config/src/advanced.rs"]
+mod advanced;
 mod analysis;
 mod app;
 mod capture_ui;
@@ -61,7 +63,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("fgvk")
             .with_app_id("fgvk")
-            .with_inner_size([540.0, 760.0]),
+            .with_inner_size([744.0, 760.0])
+            .with_min_inner_size([540.0, 400.0]),
         ..Default::default()
     };
     eframe::run_native(

@@ -1,4 +1,4 @@
-use super::{hint, section, App};
+use super::{hint, App};
 use crate::launcher_conf::{Logging, Switch};
 use crate::live::{Reading, Row, View};
 use crate::theme;
@@ -31,7 +31,6 @@ const LOGGING: [(Switch, &str, &str); 4] = [
 impl App {
     pub(super) fn live_readings(&mut self, ui: &mut Ui) {
         let palette = theme::current(ui.ctx());
-        section(ui, "Live");
         let mut enabled = self.launcher.view().unwrap_or_default().get(Switch::Live);
         if ui.checkbox(&mut enabled, "Live readings").changed() {
             let result = self.launcher.set(Switch::Live, enabled);
@@ -72,7 +71,6 @@ impl App {
     /// starts a game. A file that fails the strict rules is shown as an error and left unchanged.
     pub(super) fn logging(&mut self, ui: &mut Ui) {
         let palette = theme::current(ui.ctx());
-        section(ui, "Logging");
         let logging = match self.launcher.view() {
             Ok(logging) => logging,
             Err(message) => {
@@ -98,7 +96,6 @@ impl App {
                 checkbox(ui, *option);
             }
         });
-        self.captures.show(ui);
     }
 }
 

@@ -5,6 +5,9 @@ mod appearance;
 pub(crate) mod diagnostics;
 mod games;
 mod generation;
+mod navigation;
+
+use navigation::{LogPage, Page};
 
 use crate::capture_ui::Captures;
 use crate::config::{
@@ -46,6 +49,8 @@ struct NameEdit {
 }
 
 pub struct App {
+    page: Page,
+    log_page: LogPage,
     config: Config,
     /// The standalone launcher's `launcher.conf`, which holds the Logging switches.
     launcher: LauncherConf,
@@ -98,6 +103,8 @@ impl App {
         let remembered = state_path.as_deref().and_then(state::load);
         let uid = live::own_uid();
         Self {
+            page: Page::default(),
+            log_page: LogPage::default(),
             config: Config::open(path),
             launcher: LauncherConf::open(launcher_path),
             selected: 0,
@@ -130,6 +137,7 @@ impl App {
 
     /// Open on the profile whose DLL kept a game from starting.
     pub fn start_with(&mut self, profile: String) {
+        self.page = Page::Profiles;
         self.remembered = Some(profile);
         self.show_lossless = true;
     }
@@ -177,10 +185,45 @@ impl App {
         self.confirm_delete = None;
     }
 
+    fn window(&mut self, ui: &mut Ui) {
+        let next = navigation::sidebar(ui, self.page);
+        footer(ui, &self.status);
+        let margin = if ui.available_width() < 470. { 10 } else { 18 };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(margin))
+            .show(ui, |ui| self.content(ui));
+        // Let edits in the old page observe focus loss and save first.
+        if next != self.page {
+            self.page = next;
+            self.confirm_delete = None;
+            self.picker = None;
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn content(&mut self, ui: &mut Ui) {
+        ui.heading(self.page.title());
+        if self.page == Page::Logs {
+            self.log_page.tabs(ui);
+        }
+        ui.separator();
         egui::ScrollArea::vertical()
+            .id_salt((
+                self.page,
+                (self.page == Page::Logs).then_some(self.log_page),
+            ))
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if self.page == Page::Themes {
+                    return self.appearance(ui);
+                }
+                if self.page == Page::Logs {
+                    return match self.log_page {
+                        LogPage::Saved => self.captures.show(ui),
+                        LogPage::Live => self.live_readings(ui),
+                        LogPage::Logging => self.logging(ui),
+                    };
+                }
                 match self.config.view() {
                     ConfigView::Missing(path) => {
                         if !self.auto_create_tried {
@@ -194,11 +237,11 @@ impl App {
                         self.clear_profile_drafts();
                         invalid(ui, &message);
                     }
+                    ConfigView::Ready(settings) if self.page == Page::Global => {
+                        self.advanced(ui, &settings);
+                    }
                     ConfigView::Ready(settings) => self.editor(ui, settings),
                 }
-                self.live_readings(ui);
-                self.logging(ui);
-                self.appearance(ui);
             });
     }
 
@@ -218,6 +261,7 @@ impl App {
         let Settings {
             profiles,
             default_profile,
+            ..
         } = settings;
         if !self.restored {
             self.select(initial_index(&profiles, self.remembered.as_deref()));
@@ -252,10 +296,6 @@ impl App {
                 self.lossless(ui, profile);
                 section(ui, "Precision");
                 self.precision(ui, profile);
-                ui.add_space(6.0);
-                egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
-                    self.advanced(ui, profile);
-                });
             }
             None => {
                 self.clear_profile_drafts();
@@ -284,7 +324,7 @@ impl App {
         let mut selected = self.selected;
 
         let (new_clicked, rename_clicked, delete_clicked) = ui
-            .horizontal(|ui| {
+            .horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("profile")
                     .width(170.0)
                     .selected_text(current.as_str())
@@ -398,7 +438,7 @@ impl App {
         }
         let palette = theme::current(ui.ctx());
         let (delete, cancel) = ui
-            .horizontal(|ui| {
+            .horizontal_wrapped(|ui| {
                 ui.label(format!("Delete \"{}\"?", key.name));
                 let delete = ui
                     .button(RichText::new("Delete").color(palette.error))
@@ -492,8 +532,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.sync_theme(ui.ctx());
-        footer(ui, &self.status);
-        egui::CentralPanel::default().show(ui, |ui| self.content(ui));
+        self.window(ui);
         self.remember_selection();
     }
 }
@@ -630,7 +669,7 @@ fn slider_commit<T>(draft: &mut Option<T>, value: T, response: &egui::Response) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Mode, Output, ProfileKey};
+    use crate::config::{Mode, ProfileKey};
 
     fn profile(name: &str) -> Profile {
         Profile {
@@ -645,16 +684,91 @@ mod tests {
             target: 0,
             last_target: crate::config::DEFAULT_TARGET,
             performance_mode: false,
-            output: Output::Auto,
             dll: None,
             allow_fp16: false,
-            compatibility: false,
-            copy_queue: crate::config::CopyQueue::Auto,
-            gpu: None,
-            buffer_copy: None,
-            tuning: Default::default(),
             optical_flow: true,
         }
+    }
+
+    #[test]
+    fn sidebar_switches_pages_at_both_window_widths() {
+        let folder = std::env::temp_dir().join(format!(
+            "fgvk-sidebar-{}",
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let conf = folder.join("conf.toml");
+        let text = "version=2\n[global]\ndefault_profile='A'\n[[profile]]\nname='A'\n[[profile]]\nname='B'\n";
+        std::fs::write(&conf, text).unwrap();
+        for width in [540., 744.] {
+            let ctx = egui::Context::default();
+            let themes = Catalog::open(Err(String::new()), Err(String::new()));
+            theme::apply(&ctx, &themes.palette());
+            let mut app = App::new(
+                Ok(conf.clone()),
+                None,
+                Ok(folder.join("launcher.conf")),
+                themes,
+            );
+            app.remembered = Some("B".into());
+            let draw = |app: &mut App, events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 760.),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.window(ui));
+                output.textures_delta.clear();
+                output
+                    .shapes
+                    .into_iter()
+                    .filter_map(|s| {
+                        let egui::Shape::Text(t) = s.shape else {
+                            return None;
+                        };
+                        let rect = t.galley.rect.translate(t.pos.to_vec2());
+                        Some((t.galley.text().to_owned(), rect))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut labels = draw(&mut app, vec![]);
+            for (page, button, expected) in [
+                (Page::Global, "Global settings", "Manual pacing"),
+                (Page::Logs, "Log analyzer", "Refresh list"),
+                (Page::Logs, "Logging", "Pacing log"),
+                (Page::Logs, "Live readings", "Applies when the game starts."),
+                (Page::Themes, "Themes", "Color scheme"),
+                (Page::Profiles, "Game profiles", "Frame generation"),
+            ] {
+                let (_, rect) = labels.iter().find(|(text, _)| text == button).unwrap();
+                if button == page.title() {
+                    assert!(rect.right() < 172., "{page:?} {rect:?}");
+                }
+                let pos = rect.center();
+                let click = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                draw(&mut app, vec![egui::Event::PointerMoved(pos), click(true)]);
+                draw(&mut app, vec![click(false)]);
+                labels = draw(&mut app, vec![]);
+                assert_eq!(app.page, page);
+                assert_eq!(app.selected, 1);
+                assert!(
+                    labels.iter().any(|(s, _)| s == expected),
+                    "{page:?} {labels:?}"
+                );
+                for (s, r) in &labels {
+                    assert!(r.right() <= width + 1., "{page:?} {s} {r:?}");
+                }
+            }
+        }
+        assert_eq!(std::fs::read_to_string(conf).unwrap(), text);
     }
 
     #[test]
