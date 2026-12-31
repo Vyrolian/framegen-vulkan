@@ -2,6 +2,15 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
+## 2.7.0
+
+- **Direct generation and frame copies.** The built-in renderer can skip the first generated frame's copy. Compute output can use a separate copy queue on NVIDIA and Mesa. Supported HDR10 paths keep images in their packed format.
+- **Pacing and VRR.** Fixed multipliers use GPU completion timestamps when available. Generated frames can go out individually, including with VSync. A missing Wayland refresh interval no longer interrupts optimized waits when a usable rate is known.
+- **Target FPS.** Output scheduling adapts to changes in game speed independently of the fixed-mode FPS limit. Eligible Reflex games can use FGVK's GPU prediction to schedule simulation starts.
+- **Settings.** The sidebar separates profiles, global settings, log analysis and themes. Choose output and pacing settings per GPU, copy pacing settings between GPUs or restrict a profile to a particular GPU.
+- **Diagnostics.** Live readings compare the session with the last five seconds. The log analyzer also opens saved pacing logs. Traces identify slow presentation steps and long waits for swapchain locks.
+- **Upgrades.** The native installer preserves locally modified files beside their replacements.
+
 ## 2.6.0
 
 - **Frames reach the screen sooner:** without VSync, the renderer now copies each finished frame into its screen image before the time at which it is due, and only presents it at that time. The copy used to start at that time, so every frame came later by its length, and on AMD the game's next work could get in front of it. This was only so for an FPS target on AMD, now it is for every multiplier, on NVIDIA too. In a test program on a Radeon 780M at 85 FPS and 2× with a full GPU, 6 instead of 118 of 1,176 frames are lost and a real frame is ready after 16.7 instead of 20.0 ms. On an RTX 4060 Laptop GPU it is ready 0.5 to 1.4 ms sooner at 2× to 5×. On the screen, the difference was about 0.13 ms in Cyberpunk 2077, because the desktop needs most of that time anyway. With VSync, and on AMD without explicit synchronization (X11, older desktops or a Mesa older than 25), nothing changes.
