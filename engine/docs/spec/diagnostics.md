@@ -33,7 +33,8 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 | `output` | Source entry and admission times, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for, `application_mode` and `output_mode` as Vulkan present mode numbers, and the number of skipped generated images on the real output |
 | `presented` | Time on screen, clock, refresh period, flags, sequence number |
 | `output-stall` | Worker step, start and end on the monotonic clock and duration in ns. Join to `output` by context and ordinal. |
-| `swapchain-hold` | A guarded call held the swapchain lock for at least 1 ms. Includes context, Vulkan command, begin, end and duration in ns. Reflex markers also include the numeric marker and Reflex frame ID. |
+| `swapchain-hold` | A guarded call held the swapchain lock for at least 1 ms. Includes context, Vulkan command, begin, end and duration in ns. |
+| `marker-stall` | A lower `vkSetLatencyMarkerNV` call lasted at least 1 ms. Includes context, marker number, Reflex frame ID, begin, end and duration in ns. The worker can use the swapchain during the call. |
 | `discarded` | The compositor never showed it |
 | `generation-gpu` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, the source copy and G1 completion ticks, tick period, generated count and worker readiness time |
 | `copy-gpu`, `calibration` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, GPU ticks of each measured copy and, when supported, pairs of GPU and host time |

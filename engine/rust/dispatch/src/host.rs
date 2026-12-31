@@ -4,7 +4,7 @@
 //! Host access to objects that the application names while a worker uses them.
 //! vkQueuePresentKHR and vkAcquireNextImageKHR declare the swapchain
 //! externally synchronized. The application cannot see the worker's calls, so
-//! the layer keeps every other command on that swapchain apart from them.
+//! the layer serializes conflicting commands on that swapchain.
 use ash::vk;
 use std::{
     ffi::CStr,
@@ -47,20 +47,50 @@ impl Host {
         });
     }
 
-    /// Only time the part inside the mutex. A caller queued behind the
-    /// worker must never be reported as holding up that worker.
+    /// Time the lower call, excluding any wait for access. Send the record
+    /// after releasing the mutex so the writer cannot delay the worker.
     pub(crate) fn command<R>(&self, name: Command, call: impl FnOnce() -> R) -> R {
-        let Some(capture) = self.capture.get() else {
-            return self.with(call);
-        };
-        let (result, begin, end) = self.with(|| {
+        let run = || {
+            let Some(capture) = self.capture.get() else {
+                return (call(), None);
+            };
             let begin = (capture.clock)();
             let result = call();
-            (result, begin, (capture.clock)())
-        });
-        if begin != 0 && end.saturating_sub(begin) >= 1_000_000 {
+            let end = (capture.clock)();
+            let slow = begin != 0 && end.saturating_sub(begin) >= 1_000_000;
+            (result, slow.then_some((capture, begin, end)))
+        };
+        let (result, report) = match name {
+            // vkSetLatencyMarkerNV explicitly allows concurrent swapchain
+            // access except destruction. Forward synchronously while the
+            // application owns the live handle, never on a deferred task.
+            Command::Marker(..) => run(),
+            Command::Named(_) => self.with(run),
+        };
+        if let Some((capture, begin, end)) = report {
             (capture.report)(name, begin, end);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_leaves_worker_access_free_but_sleep_and_timing_queries_exclude_it() {
+        let host = Host::default();
+        host.command(
+            Command::Marker(vk::LatencyMarkerNV::PRESENT_END, 5579),
+            || {
+                assert!(host.access.try_lock().is_ok());
+            },
+        );
+        for name in [c"vkLatencySleepNV", c"vkGetLatencyTimingsNV"] {
+            host.command(Command::Named(name), || {
+                assert!(host.access.try_lock().is_err());
+            });
+        }
     }
 }

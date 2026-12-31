@@ -505,8 +505,9 @@ The ID travels with the **first** output of a batch, not with the real frame. A 
 
 ## Commands that share the swapchain
 
-Vulkan forbids any other command on a swapchain while a present or an acquire on it runs. The game cannot know that the worker is inside such a call. One lock per lower swapchain keeps them apart:
+The game cannot know when the worker is acquiring or presenting an image. One lock per lower swapchain serializes commands that need exclusive access.
 
 - The worker holds it for each lower acquire and each lower present, and takes it last, inside the private queue lock. It polls the acquire without a timeout, so the lock is never held for long.
-- The layer takes it for the game's calls of `vkSetHdrMetadataEXT`, `vkSetLatencyMarkerNV`, `vkLatencySleepNV`, `vkSetLatencySleepModeNV`, `vkGetLatencyTimingsNV`, `vkGetSwapchainStatusKHR`, `vkGetSwapchainCounterEXT`, `vkSetLocalDimmingAMD`, the two GOOGLE display timing commands and the EXT present timing commands. They are otherwise forwarded unchanged.
+- The layer takes it for the game's calls of `vkSetHdrMetadataEXT`, `vkLatencySleepNV`, `vkSetLatencySleepModeNV`, `vkGetLatencyTimingsNV`, `vkGetSwapchainStatusKHR`, `vkGetSwapchainCounterEXT`, `vkSetLocalDimmingAMD`, the two GOOGLE display timing commands and the EXT present timing commands. They are otherwise forwarded unchanged.
+- [`vkSetLatencyMarkerNV`](https://docs.vulkan.org/refpages/latest/refpages/source/vkSetLatencyMarkerNV.html) expressly permits simultaneous use of the swapchain except for destruction. The layer records the marker as before and forwards it synchronously on the calling thread without taking the worker's swapchain lock. The application must keep the swapchain alive until the call returns.
 - The present waits stay outside, because they block.

@@ -661,7 +661,7 @@ impl Factory {
         let mut trace = state.origins.trace(app.surface);
         if let Some(trace) = &mut trace {
             trace.set_output_mode_override(forced);
-            trace.capture_holds(pool.swapchain());
+            trace.capture_calls(pool.swapchain());
         }
         let reflex = state.reflex.track(
             self.device.handle(),
