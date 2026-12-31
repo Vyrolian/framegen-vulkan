@@ -173,8 +173,14 @@ unsafe extern "system" fn marker(
             if marker == vk::LatencyMarkerNV::SIMULATION_START && state.origins.follows_markers() {
                 state.origins.simulation(swapchain, id);
             }
+            if super::watch::wanted() {
+                return state
+                    .watched
+                    .call(swapchain, Command::Marker(marker, id), || {
+                        lower(device, swapchain, info)
+                    });
+            }
             state.reflex.marker(swapchain, marker, id);
-            state.watched.marker(swapchain, marker, id);
             state
                 .device(device)
                 .command(swapchain, Command::Marker(marker, id), || {
@@ -196,6 +202,13 @@ unsafe extern "system" fn sleep(
                 return FAILED;
             };
             let started = state.origins.sleep();
+            if super::watch::wanted() {
+                return state
+                    .watched
+                    .call(swapchain, Command::Named(c"vkLatencySleepNV"), || {
+                        lower(device, swapchain, info)
+                    });
+            }
             state.reflex.adopt(swapchain);
             let status = state.device(device).command(
                 swapchain,

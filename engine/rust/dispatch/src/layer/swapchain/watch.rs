@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Vyrolian
 //! Only watches the presents that reach this layer. The device, its swapchains and
 //! every call stay as they were asked for.
-use super::super::surface::{monotonic, Frame, Trace};
+use super::super::surface::{monotonic, Frame, NativeCalls, Trace};
 use super::{reflex::Markers, Status};
+use crate::host::Command;
 use ash::vk;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -66,6 +67,7 @@ struct Watched {
     handle: vk::SwapchainKHR,
     mode: vk::PresentModeKHR,
     markers: Mutex<Markers>,
+    calls: NativeCalls,
     output: Mutex<Output>,
 }
 
@@ -92,6 +94,7 @@ impl Swapchains {
             handle,
             mode,
             markers: Mutex::default(),
+            calls: trace.native_calls(),
             output: Mutex::new(Output {
                 trace,
                 ordinal: 0,
@@ -105,10 +108,19 @@ impl Swapchains {
         lock(&self.0).retain(|w| w.handle != handle);
     }
 
-    pub(super) fn marker(&self, handle: vk::SwapchainKHR, marker: vk::LatencyMarkerNV, id: u64) {
-        if let Some(watched) = self.find(handle) {
+    pub(super) fn call<R>(
+        &self,
+        handle: vk::SwapchainKHR,
+        command: Command,
+        lower: impl FnOnce() -> R,
+    ) -> R {
+        let Some(watched) = self.find(handle) else {
+            return lower();
+        };
+        if let Command::Marker(marker, id) = command {
             lock(&watched.markers).note(marker, id);
         }
+        watched.calls.time(command, lower)
     }
 
     /// # Safety
@@ -129,7 +141,11 @@ impl Swapchains {
         };
         let reflex = lock(&watched.markers).frame();
         let mut output = lock(&watched.output);
-        output.present(&watched, image, reflex, call)
+        output.present(&watched, image, reflex, || {
+            watched
+                .calls
+                .time(Command::Named(c"vkQueuePresentKHR"), call)
+        })
     }
 }
 
@@ -173,7 +189,30 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ash::vk::Handle;
     use std::ptr;
+
+    #[test]
+    fn native_call_does_not_wait_for_an_in_progress_present() {
+        let chains = Swapchains::default();
+        let handle = vk::SwapchainKHR::from_raw(17);
+        chains.open(
+            handle,
+            vk::PresentModeKHR::IMMEDIATE,
+            Some(Trace::default()),
+        );
+        let watched = chains.find(handle).unwrap();
+        let _present = lock(&watched.output);
+        let command = Command::Marker(vk::LatencyMarkerNV::PRESENT_START, 64);
+        let result = chains.call(handle, command, || {
+            assert!(chains.0.try_lock().is_ok());
+            assert_eq!(watched.markers.try_lock().unwrap().frame(), 64);
+            Status::SUBOPTIMAL_KHR
+        });
+        assert_eq!(result, Status::SUBOPTIMAL_KHR);
+        chains.close(handle);
+        assert_eq!(chains.call(handle, command, || 23), 23);
+    }
 
     #[test]
     fn only_the_real_image_has_a_number() {

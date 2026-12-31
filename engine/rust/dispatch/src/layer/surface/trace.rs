@@ -246,6 +246,7 @@ impl Steps {
 
 enum Record {
     SwapchainCall(u64, Command, u64, u64),
+    NativeCall(u64, Command, u64, u64),
     Stall(Tag, Span),
     Output(
         Tag,
@@ -312,10 +313,13 @@ fn chain_key(chain: vk::SwapchainKHR) -> u64 {
 impl Record {
     fn write(self, file: &mut impl Write) -> io::Result<()> {
         let tag = match self {
-            Self::SwapchainCall(context, command, begin, end) => {
-                let event = match command {
-                    Command::Named(_) => "swapchain-hold",
-                    Command::Marker(..) => "marker-stall",
+            Self::SwapchainCall(context, command, begin, end)
+            | Self::NativeCall(context, command, begin, end) => {
+                let event = match (&self, command) {
+                    (Self::NativeCall(..), Command::Marker(..)) if end - begin < SLOW_NS => "marker-sample",
+                    (_, Command::Marker(..)) => "marker-stall",
+                    (Self::NativeCall(..), _) => "native-stall",
+                    _ => "swapchain-hold",
                 };
                 write!(file, "framegen-vulkan: Rust pacing context={context} event={event} begin_ns={begin} end_ns={end} duration_ns={} ", end - begin)?;
                 return match command {
@@ -499,7 +503,46 @@ impl Drop for Sink {
     }
 }
 
+/// Independent of the present lock. Native calls on different threads may
+/// overlap, in particular a Reflex marker and the next image acquisition.
+pub(in crate::layer) struct NativeCalls {
+    context: u64,
+    sink: Option<Arc<Sink>>,
+    sampled: std::sync::atomic::AtomicBool,
+}
+
+impl NativeCalls {
+    pub(in crate::layer) fn time<R>(&self, command: Command, call: impl FnOnce() -> R) -> R {
+        let Some(sink) = &self.sink else {
+            return call();
+        };
+        let begin = now();
+        let result = call();
+        let end = now();
+        if begin != 0 && end >= begin {
+            // A fast sample confirms that PRESENT_END actually reaches the recorder.
+            let first = matches!(
+                command,
+                Command::Marker(vk::LatencyMarkerNV::PRESENT_END, _)
+            ) && !self.sampled.load(Relaxed)
+                && !self.sampled.swap(true, Relaxed);
+            if first || end - begin >= SLOW_NS {
+                sink.send(Record::NativeCall(self.context, command, begin, end));
+            }
+        }
+        result
+    }
+}
+
 impl Trace {
+    pub(in crate::layer) fn native_calls(&self) -> NativeCalls {
+        NativeCalls {
+            context: self.context,
+            sink: self.sink.clone(),
+            sampled: Default::default(),
+        }
+    }
+
     /// The host belongs to this swapchain. Capture only the bounded writer
     /// and context, so the callback cannot keep the swapchain alive.
     pub(in crate::layer) fn capture_calls(&self, host: &Host) {
@@ -783,6 +826,36 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_calls_identify_the_marker_and_never_report_a_worker_lock() {
+        let marker = Command::Marker(vk::LatencyMarkerNV::PRESENT_END, 301);
+        let acquire = Command::Named(c"vkAcquireNextImageKHR");
+        let mut line = Vec::new();
+        for (record, event) in [
+            (Record::NativeCall(7, marker, 1, 21), "marker-sample"),
+            (
+                Record::NativeCall(7, marker, 1, 1 + SLOW_NS),
+                "marker-stall",
+            ),
+            (
+                Record::NativeCall(7, acquire, 1, 1 + SLOW_NS),
+                "native-stall",
+            ),
+            (
+                Record::SwapchainCall(7, acquire, 1, 1 + SLOW_NS),
+                "swapchain-hold",
+            ),
+        ] {
+            line.clear();
+            record.write(&mut line).unwrap();
+            let text = std::str::from_utf8(&line).unwrap();
+            assert!(text.contains(&format!("context=7 event={event} ")));
+            if event.starts_with("marker") {
+                assert!(text.contains("command=vkSetLatencyMarkerNV marker=5 reflex_id=301"));
+            }
+        }
+    }
 
     #[test]
     fn generation_gpu_pairs_both_device_ticks_with_the_source_and_worker_clock() {
