@@ -535,6 +535,42 @@ fn ordinary_delay_recovery_stays_within_the_target_rate_margin() {
 }
 
 #[test]
+fn a_stall_starts_one_complete_measurement_regardless_of_window_position() {
+    let step = 5_882_352;
+    for offset in 0..16 {
+        let mut d = Display::default();
+        let mut grid = Grid::default();
+        let mut previous = Time::ZERO;
+        let limits = Limits {
+            whole: true,
+            capacity: 4,
+            ..limits(170., 2)
+        };
+        for i in 0..350 {
+            let elapsed = i - 300i32 - offset;
+            let arrival = at(1_000_000_000 + i as u64 * 2 * step);
+            let batch = grid.source(arrival, &limits);
+            let end = arrival + if elapsed == 0 { 22_000_000 } else { 2_000_000 };
+            let ready = Ready {
+                arrival,
+                now: previous.max(end),
+                finished: Some(end),
+                fifo: false,
+            };
+            let times = d.times(ready, &batch);
+            let gap = times[0].since(previous);
+            if (1..16).contains(&elapsed) {
+                assert_eq!(gap, step);
+            } else if elapsed == 16 {
+                assert_eq!(gap, batch.min_step_ns);
+            }
+            previous = times[batch.outputs() - 1];
+            d.sent(previous, step);
+        }
+    }
+}
+
+#[test]
 fn a_divisor_change_corrects_late_admission_toward_the_faster_cap() {
     let mut grid = Grid::default();
     let limits = Limits {

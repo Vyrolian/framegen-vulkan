@@ -31,7 +31,7 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
         EvenSamples => ("Even interpolation", "When simulation follows the target clock, evenly space the motion between two real frames. Off uses measured sample positions."),
         Multiplier => ("Game rate divisor", "Without exact simulation markers, divide the target by this number to cap the game. Auto adjusts the divisor to the measured load. Lower game limits still apply. A slow frame can still use up to four generated images."),
         Confirm => ("Confirm rate change", "How long to confirm a rate change from average load. Auto can raise game FPS after 16 consecutive frames with measured spare time if even the slowest fits the faster rate."),
-        Tolerance => ("Cap tolerance", "Allow this much variation when choosing a divisor and detecting a steady game cap. For whole batches this also limits how far output FPS can rise above target to recover delay. At 0% extra delay can persist."),
+        Tolerance => ("Cap tolerance", "Allow this much extra game time before lowering the cap. A confirmed increase must fit the faster rate. Early increases need this much spare time on every frame."),
         Short => ("Recent intervals", "Estimate the current sustainable rate over this many source intervals. Off skips the short average."),
         Long => ("Stable intervals", "Estimate a steady game rate over this many source intervals. Off disables matching the measured rate to the cap."),
         Lock => ("Grid lock", "On the optional free grid, require this many close intervals before following a whole ratio. Off disables locking."),
@@ -41,7 +41,8 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
         Tail => ("Late image correction", "Compensate for repeated late generated images even if the real frames arrived on time."),
         Calm => ("Maximum delay history", "With exact markers, lengthen the delay measurement window after stable periods. The shortest window is 16 batches."),
         Reserve => ("Delay reserve", "Extra time to retain after measuring how early the least favorable batch was ready."),
-        Decay => ("Delay recovery", "Remove this fraction of excess delay per output. For whole batches, Cap tolerance limits the speedup."),
+        Decay => ("Delay recovery", "Remove this fraction of excess delay per output, subject to the recovery limit for whole batches."),
+        RecoveryLimit => ("Recovery limit", "Maximum speedup when recovering delay in whole batches. At the FIFO refresh limit, pace the game slightly later instead. At 0% extra delay can persist."),
     }
 }
 
@@ -57,7 +58,14 @@ fn label(rule: Rule, n: u8) -> String {
     if n == 0
         && !matches!(
             rule,
-            IntervalSource | Multiplier | Tolerance | Calm | Reserve | Margin | SpreadFloor
+            IntervalSource
+                | Multiplier
+                | Tolerance
+                | RecoveryLimit
+                | Calm
+                | Reserve
+                | Margin
+                | SpreadFloor
         )
     {
         return "Off".into();
@@ -81,7 +89,7 @@ fn label(rule: Rule, n: u8) -> String {
         }
         Margin => format!("{:.1} ms", f32::from(n) / 10.),
         SpreadFloor => format!("{} µs", u16::from(n) * 50),
-        Tolerance => format!("{:.1}%", f32::from(n) / 10.),
+        Tolerance | RecoveryLimit => format!("{:.1}%", f32::from(n) / 10.),
         Jitter | Hitch | HitchFilter => format!("{n}×"),
         IdleShare => format!("1 in {n}"),
         Response | JitterHistory | GpuHistory | Decay | Carry => format!("1/{n}"),
@@ -254,7 +262,10 @@ const GROUPS: &[(&str, &[Rule])] = &[
         "Target FPS · source timing",
         &[Short, Long, Lock, Carry, Blocked, Hitch],
     ),
-    ("Target FPS · output timing", &[Tail, Calm, Reserve, Decay]),
+    (
+        "Target FPS · output timing",
+        &[Tail, Calm, Reserve, Decay, RecoveryLimit],
+    ),
 ];
 
 fn header(title: &str, changes: usize, open: bool) -> egui::CollapsingHeader {
@@ -395,7 +406,7 @@ mod tests {
             let start = position("Target FPS · simulation · 10 changed");
             let rate = position("Target FPS · rate selection · 3 changed");
             let source = position("Target FPS · source timing · 6 changed");
-            let output = position("Target FPS · output timing · 4 changed");
+            let output = position("Target FPS · output timing · 5 changed");
             for name in simulation
                 .into_iter()
                 .chain(["FGVK controls Reflex sleep", "FGVK driver cap"])
@@ -407,6 +418,7 @@ mod tests {
             }
             assert!((source..output).contains(&position("Recent intervals")));
             assert!(position("Delay recovery") > output);
+            assert!(position("Recovery limit") > output);
             for name in Rule::ALL
                 .iter()
                 .map(|&r| description(r).0)

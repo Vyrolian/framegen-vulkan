@@ -120,7 +120,7 @@ rules! {
     EvenSamples => ("pacing_even_samples", 0, 1, 1),
     Multiplier => ("pacing_target_ratio", 0, 4, 0),
     Confirm => ("pacing_raise_windows", 1, 16, 5),
-    Tolerance => ("pacing_cap_tolerance", 0, 50, 10),
+    Tolerance => ("pacing_cap_tolerance", 0, 50, 20),
     Short => ("pacing_recent_history", 0, 32, 8),
     Long => ("pacing_source_history", 0, 32, 32),
     Lock => ("pacing_ratio_lock", 0, 32, 16),
@@ -131,6 +131,7 @@ rules! {
     Calm => ("pacing_delay_memory", 0, 3, 3),
     Reserve => ("pacing_delay_reserve", 0, 32, 8),
     Decay => ("pacing_delay_decay", 1, 32, 12),
+    RecoveryLimit => ("pacing_recovery_limit", 0, 50, 10),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

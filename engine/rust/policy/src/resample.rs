@@ -29,6 +29,8 @@ pub struct Batch {
     pub step_ns: u64,
     /// Shortest interval allowed when recovering spare delay on a whole source.
     pub min_step_ns: u64,
+    /// At the FIFO refresh limit, extra output speed only fills the queue.
+    pub recover_on_source: bool,
     /// Length of the source interval.
     pub span_ns: u64,
     /// How far the first output lies behind the earliest point that this
@@ -95,6 +97,8 @@ pub struct Grid {
     carry: i64,
     /// Admission time past the last output slot on the latest whole source.
     wait_ns: u64,
+    /// The preceding game release was deliberately delayed for FIFO.
+    source_hold: u64,
     exact: bool,
     /// An exact source clock can also have its own, non-divisor cap.
     whole: bool,
@@ -114,6 +118,7 @@ impl Default for Grid {
             target: 0.0,
             carry: 0,
             wait_ns: 0,
+            source_hold: 0,
             exact: false,
             whole: false,
             met: 0,
@@ -151,6 +156,19 @@ fn covered_ns(elapsed: u64, previous_wait: u64, wait: u64, usual: u64) -> u64 {
 }
 
 impl Grid {
+    pub(crate) fn source_hold(&self) -> u64 {
+        self.source_hold
+    }
+
+    /// Move the next simulation wake and its sampling grid together.
+    pub(crate) fn move_beat(&mut self, ns: u64) {
+        self.last += ns as i64;
+    }
+
+    pub(crate) fn hold_next(&mut self, ns: u64) {
+        self.source_hold = ns;
+    }
+
     pub(crate) fn configure(&mut self, rules: Rules) {
         self.rules = rules;
     }
@@ -186,6 +204,7 @@ impl Grid {
 
     /// Start the next interval here without changing the current batch.
     pub fn resume_at(&mut self, now: Time) {
+        self.source_hold = 0;
         self.count = 0;
         self.arrive(now);
         self.last = 0;
@@ -271,7 +290,11 @@ impl Grid {
             self.rules[Rule::Long] != 0 && usual.abs_diff(capped) < capped * tolerance / 1000;
         // A blocked present must not appear to exhaust the image budget.
         // Keep the actual span for readiness.
-        let covered = covered_ns(elapsed, previous_wait, self.wait_ns, capped);
+        // A later game wake repays queued time. Giving it another output
+        // would put the same delay straight back into the FIFO.
+        let hold = core::mem::take(&mut self.source_hold);
+        let adjusted = elapsed.saturating_sub(hold);
+        let covered = covered_ns(adjusted, previous_wait, self.wait_ns, capped);
         // Stretch only if both this interval and the recent source rate
         // exceed capacity. A previous slow cap must never slow a new one.
         let step = target.max(recent.min(covered / most as u64));
@@ -280,7 +303,7 @@ impl Grid {
         let due = covered as i64 + before;
         let outputs = ((due + step / 2) / step).clamp(1, most as i64);
         self.carry = (due - outputs * step).clamp(-step / 2, step / 2);
-        if held && usual <= capped && self.rules[Rule::Carry] != 0 {
+        if held && (usual <= capped || hold > 0) && self.rules[Rule::Carry] != 0 {
             // Smooth jitter, but keep the fractional time of a source
             // running below the cap so it can earn the next output.
             self.carry -= self.carry / i64::from(self.rules[Rule::Carry]);
@@ -291,7 +314,8 @@ impl Grid {
             real: true,
             step_ns: step as u64,
             // Round the minimum period up to respect the rate tolerance.
-            min_step_ns: target - target * tolerance / (1000 + tolerance),
+            min_step_ns: target - recovery_per_slot(target, &self.rules),
+            recover_on_source: false,
             span_ns: elapsed,
             // The display runs ahead of the source by up to half a step.
             early_ns: if held { 0 } else { step / 2 - before },
@@ -407,6 +431,11 @@ impl Grid {
     }
 }
 
+pub(crate) fn recovery_per_slot(step: u64, rules: &Rules) -> u64 {
+    let limit = u64::from(rules[Rule::RecoveryLimit]);
+    step * limit / (1000 + limit)
+}
+
 /// Batches to observe before spending spare delay.
 const WINDOW: u8 = 16;
 /// Up to 128 batches with exact source times.
@@ -438,6 +467,7 @@ impl Tail {
 #[derive(Default)]
 pub struct Display {
     rules: Rules,
+    source_hold: u64,
     slot: Option<Time>,
     spare: Option<u64>,
     seen: u8,
@@ -471,6 +501,11 @@ pub struct Ready {
 }
 
 impl Display {
+    /// Consumed once with the worker's completion for this batch.
+    pub fn take_source_hold(&mut self) -> u64 {
+        core::mem::take(&mut self.source_hold)
+    }
+
     pub fn configured(rules: Rules) -> Self {
         Self {
             rules,
@@ -479,6 +514,7 @@ impl Display {
     }
 
     pub fn times(&mut self, ready: Ready, batch: &Batch) -> [Time; MAX + 1] {
+        self.source_hold = 0;
         let step = batch.step_ns;
         let work = ready.finished.unwrap_or(ready.now).since(ready.arrival);
         let work = match self.work {
@@ -539,6 +575,14 @@ impl Display {
                 0
             };
         }
+        // A stall cannot contribute spare time. Start a full measurement
+        // with the next batch instead of counting this stall twice.
+        if batch.min_step_ns != 0 && self.rest == RECUR && ready.since(planned) > step {
+            self.seen = 0;
+            self.spare = None;
+            self.excess = 0;
+            self.calm = 0;
+        }
         let mut next = planned;
         // Outputs with a display time leave early, so the last one can still
         // lie ahead. A long cut must not put the next one before it. The rest
@@ -551,7 +595,13 @@ impl Display {
                 .max(step / 32)
                 .min(max_cut)
                 .min(self.excess);
-            let due = (next - cut).max(ready);
+            let shift = if fifo && batch.recover_on_source {
+                self.source_hold += cut;
+                0
+            } else {
+                cut
+            };
+            let due = (next - shift).max(ready);
             *time = due.max(least);
             let cut = cut - time.since(due);
             self.excess -= cut;

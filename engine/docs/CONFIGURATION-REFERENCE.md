@@ -148,7 +148,7 @@ These settings affect timing decisions only. Image ownership, synchronization wa
 | --- | ---: | --- | --- |
 | `pacing_target_ratio` | 0 | 0–4 | **Game rate divisor** (0 auto, 1–4 select 2×–5×). Without exact simulation markers, Auto adjusts the game cap to the measured load. A fixed choice sets the desired game cap to target divided by that number. Lower game limits still apply. Slow frames can use all available generated images regardless of the divisor. |
 | `pacing_raise_windows` | 5 | 1–16 | **Confirm rate change** (groups of 16 game frames, shown as 16–256 frames). How many group averages must agree on the direction. Auto can raise game FPS earlier if 16 consecutive frames had measured spare time and even the slowest fits the faster rate. |
-| `pacing_cap_tolerance` | 10 | 0–50 | **Cap tolerance** (units of 0.1%). Allow this much variation around a divisor boundary and when recognizing a stable cap. Also limits the scheduled speedup above target during delay recovery for whole batches. At zero excess delay can persist. |
+| `pacing_cap_tolerance` | 20 | 0–50 | **Cap tolerance** (units of 0.1%). Allow this much extra game time when keeping the current cap. An early increase needs this much spare time. A confirmed increase must fit the nominal budget. Also used to recognize a steady game cap. |
 
 The old keys `pacing_probe_seconds`, `pacing_slow_intervals` and `pacing_raise_gain` have no effect. Existing profile files can keep them.
 
@@ -170,7 +170,8 @@ The old keys `pacing_probe_seconds`, `pacing_slow_intervals` and `pacing_raise_g
 | `pacing_tail_correction` | 1 | 0–1 | **Late image correction** (0 off, 1 on). Compensate for repeated late generated images even if the real frames arrived on time. |
 | `pacing_delay_memory` | 3 | 0–3 | **Maximum delay history** (doublings of 16 batches). With exact markers, lengthen the delay measurement window after stable periods. The shortest window is 16 batches. |
 | `pacing_delay_reserve` | 8 | 0–32 | **Delay reserve** (units of 1/64 of the output interval). Extra time to retain after measuring how early the least favorable batch was ready. |
-| `pacing_delay_decay` | 12 | 1–32 | **Delay recovery** (denominator of the adjustment fraction). Remove this fraction of excess delay per output, subject to Cap tolerance for whole batches. |
+| `pacing_delay_decay` | 12 | 1–32 | **Delay recovery** (denominator of the adjustment fraction). Remove this fraction of excess delay per output, subject to the recovery limit for whole batches. |
+| `pacing_recovery_limit` | 10 | 0–50 | **Recovery limit** (units of 0.1%). Maximum temporary speedup for whole batches. Also bounds how far to move the game clock per slot when recovering at the FIFO refresh limit, including aligned Reflex starts. At zero extra delay can persist. |
 
 ## Explicit launch selection
 

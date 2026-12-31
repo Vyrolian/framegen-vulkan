@@ -353,6 +353,125 @@ fn game_cap_changes_never_limit_target_slots() {
 }
 
 #[test]
+fn fifo_at_refresh_returns_delay_through_the_game_clock() {
+    let step = interval(170.);
+    for exact in [false, true] {
+        let link = Starts::default();
+        let mut rate = Rate::new(Multiplier::Five);
+        let mut pacer = Pacer::default();
+        let mut display = Display::default();
+        let mut now = Time::from_ns(1_000_000_000);
+        let mut previous = Time::ZERO;
+        let mut recovered = 0;
+        // The game can comfortably finish within its period. One slow GPU
+        // frame leaves 20 ms of delay which faster FIFO sends cannot clear.
+        for i in 0..640 {
+            let frame = Source {
+                marker: if exact { now.ns() } else { 0 },
+                at: now,
+                admitted: now,
+                fifo: true,
+                ..Source::default()
+            };
+            let mut goal = rate.limit(
+                profile(170, 0),
+                Route::Whole,
+                frame,
+                Some(&link),
+                |_, _, _| panic!("the FIFO hold was counted as game work"),
+                || Some(170.),
+            );
+            let requested = display.take_source_hold();
+            assert!(requested <= 2 * step / 100);
+            let deadline = goal.schedule(&mut pacer, requested, !exact);
+            let batch = rate.resample(goal, Some(&link)).unwrap();
+            if i > 1 {
+                assert!(batch.recover_on_source);
+                assert!(batch.real);
+                assert_eq!(batch.outputs(), 2, "{i}, exact={exact}");
+            }
+            let end = now + if i == 300 { 22_000_000 } else { 2_000_000 };
+            let ready = Ready {
+                arrival: now,
+                now: end.max(previous),
+                finished: Some(end),
+                fifo: true,
+            };
+            let times = display.times(ready, &batch);
+            for &t in &times[..batch.outputs()] {
+                assert!(t.since(previous) >= step);
+                previous = t;
+            }
+            display.sent(previous, step);
+            if i > 300 {
+                recovered += requested;
+            }
+            if i == 639 {
+                assert!(times[0].since(end) < 1_000_000, "{exact}, {recovered}");
+            }
+            now = if exact {
+                rate.grid.beat().unwrap() + 2 * step
+            } else {
+                Time::from_ns(deadline.return_ns) + 2_000_000
+            };
+        }
+        assert!(
+            (19_000_000..=20_000_000).contains(&recovered),
+            "{exact}, {recovered}"
+        );
+    }
+}
+
+#[test]
+fn recovery_limit_is_independent_of_cap_tolerance_and_only_fifo_at_refresh_holds() {
+    for tolerance in [0, 10, 50] {
+        for limit in [0, 10, 50] {
+            for (fifo, hz, owns) in [
+                (true, 170., true),
+                (true, 240., true),
+                (false, 170., true),
+                (true, 170., false),
+            ] {
+                let mut p = profile(170, 0);
+                p.startup.tuning.rules.set(Rule::Tolerance, tolerance);
+                p.startup.tuning.rules.set(Rule::RecoveryLimit, limit);
+                let mut rate = Rate::new(Multiplier::Five);
+                let mut pacer = Pacer::default();
+                let t = Time::from_ns(1_000_000_000);
+                let step = interval(170.);
+                for i in 0..2 {
+                    let now = t + i * step;
+                    let mut goal = rate.limit(
+                        p,
+                        Route::Whole,
+                        Source {
+                            fifo,
+                            at: now,
+                            admitted: now,
+                            ..Source::default()
+                        },
+                        None::<&Starts>,
+                        |_, _, _| unreachable!(),
+                        || Some(hz),
+                    );
+                    let deadline =
+                        goal.schedule(&mut pacer, if i == 0 { 0 } else { u64::MAX }, owns);
+                    let batch = rate.resample(goal, None::<&Starts>).unwrap();
+                    if i == 1 {
+                        let eligible = fifo && hz == 170. && owns;
+                        assert_eq!(batch.recover_on_source, eligible);
+                        let shift = step * u64::from(limit) / (1000 + u64::from(limit));
+                        assert_eq!(batch.min_step_ns, step - shift);
+                        let extra = deadline.return_ns - (t.ns() + interval(85.));
+                        assert!(extra.abs_diff(if eligible { 2 * shift } else { 0 }) <= 2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn losing_all_timing_after_a_heavy_scene_releases_only_the_inferred_cap() {
     for fifo in [false, true] {
         for (user, manual, fastest) in [(0, 0, 2), (82, 0, 3), (0, 4, 5)] {
@@ -641,7 +760,7 @@ fn play(target: u32, cap: u32, path: Scenario, noise: &mut Noise) -> u64 {
         } else {
             Route::Whole
         };
-        let goal = rate.limit(
+        let mut goal = rate.limit(
             p,
             route,
             source,
@@ -666,7 +785,7 @@ fn play(target: u32, cap: u32, path: Scenario, noise: &mut Noise) -> u64 {
         let Deadline {
             return_ns: due,
             late_ns: late,
-        } = pacer.cap(admitted.ns(), cap, change);
+        } = goal.schedule(&mut pacer, display.take_source_hold(), delayed);
         let batch = rate.resample(goal, link);
         if batch.is_none() {
             rate.shown();

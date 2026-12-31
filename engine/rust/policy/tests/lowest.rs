@@ -330,7 +330,7 @@ fn early_recovery_accepts_the_slowest_frame_but_a_confirmed_average_still_wins()
 #[test]
 fn a_fast_average_with_a_doubtful_frame_keeps_normal_confirmation() {
     // At 170 FPS a 2× source has 11.765 ms. Even 11.7 ms misses
-    // the faster cap's 1% margin. Missing and busy samples also veto it.
+    // the faster cap's early margin. Missing and busy samples also veto it.
     for doubtful in [None, Some(0), Some(17_647_059 - 11_700_000)] {
         let mut lowest = Lowest::default();
         let mut now = Time::ZERO;
@@ -366,6 +366,45 @@ fn small_cap_errors_preserve_a_fast_source_and_a_lower_target_takes_effect_now()
     }
     assert_eq!(lowest.get(), 5);
     assert_eq!(lowest.source(Time::from_ns(140 * 29_000_000), 60.0), 2);
+}
+
+#[test]
+fn a_confirmed_load_at_the_boundary_can_recover_after_a_heavy_scene() {
+    for hz in [120., 144., 170., 240., 360.] {
+        let mut lowest = Lowest::default();
+        let mut now = Time::ZERO;
+        let period = (3e9_f64 / hz).round() as u64;
+        for _ in 0..=96 {
+            lowest.source(now, hz);
+            now = now + period;
+        }
+        assert_eq!(lowest.get(), 3);
+        let spare = period - (2e9_f64 / hz).round() as u64;
+        for i in 1..=80 {
+            let got = lowest.measured(now, hz, 0, Some(spare), &Rules::DEFAULT);
+            assert_eq!(got, if i < 80 { 3 } else { 2 }, "{hz}, {i}");
+            now = now + period;
+        }
+    }
+}
+
+#[test]
+fn crossing_the_cap_does_not_toggle_the_divisor() {
+    for run in [1, 16, 48, 80, 120] {
+        let mut lowest = Lowest::default();
+        let mut now = Time::ZERO;
+        for i in 0..2000 {
+            let work = if i / run % 2 == 0 {
+                11_904_762
+            } else {
+                11_627_907
+            };
+            let gap = work.max(11_764_705);
+            now = now + gap;
+            let got = lowest.measured(now, 170., 0, Some(gap - work), &Rules::DEFAULT);
+            assert_eq!(got, 2, "84/86 FPS, run {run}, frame {i}");
+        }
+    }
 }
 
 #[test]

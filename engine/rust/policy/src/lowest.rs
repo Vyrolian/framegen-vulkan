@@ -89,16 +89,20 @@ impl Default for Lowest {
     }
 }
 
-fn required(load: f64, current: usize, tolerance: u8) -> usize {
+fn required(load: f64, current: usize, tolerance: u8, early: bool) -> usize {
     (LEAST..MOST)
         .find(|&m| {
             let margin = f64::from(tolerance) / 1000.;
-            load <= m as f64
-                * if m < current {
-                    1.0 - margin
-                } else {
-                    1.0 + margin
-                }
+            // A full confirmation can recover at the nominal rate. Only
+            // the 16-frame shortcut needs headroom on every frame.
+            let budget = if m >= current {
+                1.0 + margin
+            } else if early {
+                1.0 - margin
+            } else {
+                1.0
+            };
+            load <= m as f64 * budget
         })
         .unwrap_or(MOST)
 }
@@ -142,6 +146,18 @@ impl Lowest {
         spare_ns: Option<u64>,
         rules: &Rules,
     ) -> usize {
+        self.after_hold(now, target, user, spare_ns, 0, rules)
+    }
+
+    pub(crate) fn after_hold(
+        &mut self,
+        now: Time,
+        target: f64,
+        user: u32,
+        spare_ns: Option<u64>,
+        hold: u64,
+        rules: &Rules,
+    ) -> usize {
         let minimum = whole_divisor(target, user).unwrap_or(MOST).max(LEAST);
         let manual = usize::from(rules[Rule::Multiplier]);
         if manual != 0 {
@@ -178,7 +194,9 @@ impl Lowest {
             return self.multiplier;
         }
         let spare = spare_ns.unwrap_or(0);
-        let work = gap.saturating_sub(spare);
+        // An intentional FIFO correction isn't game work. Actual GPU
+        // evidence already accounts for the hold and takes precedence.
+        let work = gap.saturating_sub(spare_ns.unwrap_or(hold));
         self.window.work += work;
         if spare_ns.is_some() {
             self.window.measured += 1;
@@ -190,6 +208,7 @@ impl Lowest {
                 work as f64 * target / 1e9,
                 self.multiplier,
                 rules[Rule::Tolerance],
+                true,
             )
         } else {
             self.multiplier
@@ -217,7 +236,9 @@ impl Lowest {
     fn decide(&mut self, window: Window, minimum: usize, rules: &Rules) {
         let m = self.multiplier;
         let load = window.work as f64 * self.target / (1e9 * WINDOW as f64);
-        let next = required(load, m, rules[Rule::Tolerance]).max(minimum);
+        // A period rounded to integer nanoseconds can straddle the boundary.
+        let next =
+            required(load - self.target / 1e9, m, rules[Rule::Tolerance], false).max(minimum);
         // Missing data cannot justify keeping a slow cap indefinitely.
         // Re-arm only after recovery at the faster rate, so a change of
         // cap that hides its own timing cannot cause repeated trials.
@@ -240,7 +261,7 @@ impl Lowest {
             && (window.measured == 0 || {
                 let known =
                     window.measured_work as f64 * self.target / (1e9 * window.measured as f64);
-                required(known, m, rules[Rule::Tolerance]) < m
+                required(known - self.target / 1e9, m, rules[Rule::Tolerance], false) < m
             });
         if uncertain {
             self.missing += 1;

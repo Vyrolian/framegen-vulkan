@@ -29,7 +29,7 @@ A set holds `capacity` images: the multiplier minus one, or 4 with a target rate
 
 Before it handles a present, the producer collects replies:
 
-1. Take all finished replies without waiting. Each one stores the set's release value and reports the delivery, or the failure, of its batch.
+1. Take all finished replies without waiting. Each one stores the set's release value and reports the delivery, or the failure, of its batch. The latest reply replaces the pending [FIFO recovery adjustment](rate.md#recovering-at-the-fifo-refresh-limit), including when it is zero.
 2. If nothing is outstanding, go on.
 3. The last batch decides how many batches may stay outstanding, `ahead`:
    - 0 unless it has a [target rate batch](rate.md#grid-of-a-target-rate), generated outputs spread outside a cap, or a [full-rate FIFO batch](output.md#full-rate-fifo).
@@ -69,10 +69,10 @@ The call returns `SUCCESS`, or the error that a step reported. A suboptimal lowe
 1. Apply an edited profile, see [live profiles](configuration.md#live-changes).
 2. Read the target. `shown` is the target limited to the known refresh rate.
 3. `started` is the time at which this frame began, if a [beat](waits.md#the-beat-of-a-target-rate) held it. It exists only with a target rate, an active profile, an unchanged present mode and the game's Reflex sleep call. `exact` means that it exists.
-4. Choose the outputs per source. With `exact` reset the search for the lowest multiplier. Without a target use the profile's multiplier. Without exact markers, use the [measured load](rate.md#lowest-multiplier-for-a-target) to select one divisor for the source cap and output grid.
+4. With `exact` reset the search for the lowest multiplier. Without a target use the profile's multiplier. Without exact markers, use the [measured load](rate.md#lowest-multiplier-for-a-target) to select a divisor for the source cap. The target grid retains all provisioned images.
 5. Run the [effective cap](rate.md#the-effective-cap) and log a change.
 6. Tell the [Reflex limiter](waits.md#reflex-limiter) about it, multiplying the cap by `1 + target_reflex_headroom / 100` if `exact`. The percentage defaults to 8 and accepts integers from 0 to 20. When the [manual driver cap](../CONFIGURATION-REFERENCE.md#manual-pacing) is off and the start is exact, pass zero as the layer cap to preserve the game’s interval. This gives the driver room to wake the game before the beat while keeping the output step fixed. The driver cap applies only while the driver handles low latency mode. When the [layer takes over](waits.md#reflex-limiter), the beat uses the GPU forecast and keeps the application's minimum interval.
-7. `interval = trunc(1e9 / cap)`, or zero. Run the [source cap](rate.md#source-cap) with the arrival as `now`.
+7. `interval = trunc(1e9 / cap)`, or zero. Run the [source cap](rate.md#source-cap) with the arrival as `now`. Consume the most recent FIFO adjustment once. At the refresh limit the layer can extend this one game period or shift the next aligned simulation beat after planning. Keep the nominal interval for prediction.
 8. Find the [holder](waits.md#who-holds-the-game) of the game. Unless that is `Present`, the present does not wait for the deadline. If the holder is `Driver`, the game [tells when it reads its input](waits.md#games-that-tell-when-they-read-their-input), or its token is [active](waits.md#when-the-game-is-held-by-its-own-wait), a present more than three intervals early still sleeps here, until three intervals before its deadline.
 9. `delayed` is true if there is a cap, generation is active, and the holder is `Wait` or `Present`. Then the [release controller](waits.md#release-controller) moves the release point later.
 10. Decide the [target rate batch](rate.md#grid-of-a-target-rate) from `started` or, without it, from present entry before admission. A separate Reflex source period uses whole outputs with known simulation starts. Count blocked admission past the last slot only for whole outputs measured at present entry, using the time before step 8. Restart the grid when switching timestamp sources. The worker uses the reservation time to decide when outputs can leave.

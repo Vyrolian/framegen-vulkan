@@ -4,7 +4,7 @@
 use super::*;
 use crate::proofs::{any_time, any_up_to};
 
-fn any_required(_: f64, _: usize, _: u8) -> usize {
+fn any_required(_: f64, _: usize, _: u8, _: bool) -> usize {
     any_multiplier()
 }
 

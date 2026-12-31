@@ -256,11 +256,11 @@ impl Owner {
     /// Hold an application that waits on no token at the end of its present,
     /// before it reads input for the next frame. The acquire after it then
     /// has nothing left to wait for.
-    pub fn hold(&self) {
+    pub fn hold(&self, prior_cap_ns: u64) {
         let started = now();
         if let Some(point) = self.acquire_point() {
             let held = self.gpu.at(point, started) > started;
-            let returned = self.gpu.sleep(point, Time::NEVER);
+            let returned = after_present_wait(self.gpu.sleep(point, Time::NEVER), prior_cap_ns);
             self.acquired(held, returned);
             self.set_acquire(None);
         }
@@ -320,6 +320,15 @@ impl Owner {
         let left = self.outstanding.load(Relaxed).saturating_sub(1);
         self.outstanding.store(left, Relaxed);
     }
+}
+
+/// These two deadline waits ran sequentially in this present. Other
+/// threads' holds can overlap and are never added here.
+fn after_present_wait(mut returned: Returned, prior_cap_ns: u64) -> Returned {
+    if returned.slept == Slept::Deadline && returned.cap_ns != 0 {
+        returned.cap_ns = returned.cap_ns.saturating_add(prior_cap_ns);
+    }
+    returned
 }
 
 /// One swapchain's identity. Dropping it retires its tokens, so a drain or a
@@ -1036,17 +1045,44 @@ mod tests {
     }
 
     #[test]
+    fn only_a_second_cap_wait_in_this_present_combines_with_the_first() {
+        let held = Returned {
+            at: at(120),
+            slept: Slept::Deadline,
+            cap_ns: 5,
+            prediction: None,
+        };
+        let combined = after_present_wait(held, 3);
+        assert_eq!(combined.cap_ns, 8);
+        let owner = Owner::default();
+        owner.went_on(combined);
+        let returns = owner.take_returns();
+        assert_eq!(returns.held_between(at(100), at(121)), Some(8));
+        assert_eq!(returns.held_between(at(116), at(121)), Some(4));
+        assert_eq!(returns.held_between(at(100), at(119)), None);
+        for slept in [Slept::Not, Slept::Prediction, Slept::Deadline] {
+            let open = Returned {
+                slept,
+                cap_ns: 0,
+                ..held
+            };
+            assert_eq!(after_present_wait(open, 3), open);
+        }
+    }
+
+    #[test]
     fn a_held_present_leaves_nothing_for_the_acquire() {
         let owner = Owner::default();
-        owner.hold();
+        owner.hold(0);
         assert_eq!(owner.take_returned(), None);
         let end = now() + 3 * MS;
         busy(&owner.gpu, 1, end);
         owner.set_acquire(Some(point(at(1))));
-        owner.hold();
+        owner.hold(MS);
         let returned = owner.take_returned().unwrap();
         assert!(now() >= end && returned.at >= end);
         assert_eq!(returned.slept, Slept::Prediction);
+        assert_eq!(returned.cap_ns, 0);
         assert_eq!(owner.kinds(), ACQUIRE);
         assert_eq!(owner.acquire_release(at(0)), None);
         // A second release before the next present does not hide it.
@@ -1056,7 +1092,7 @@ mod tests {
         // A point in the past does not count as a hold.
         let late = Owner::default();
         late.set_acquire(Some(point(at(1))));
-        late.hold();
+        late.hold(0);
         assert_eq!(late.kinds(), 0);
         assert!(late.take_returned().is_some());
     }
@@ -1068,7 +1104,7 @@ mod tests {
             owner.kinds.store(kind as u32, Relaxed);
             owner.set_acquire(Some(point(now() + 200 * MS)));
             let started = now();
-            owner.hold();
+            owner.hold(0);
             assert!(now().since(started) < 100_000_000);
             assert_eq!(owner.take_returned(), None);
         }
