@@ -136,19 +136,16 @@ fn a_refresh_and_cap_edit_keep_the_right_divisor() {
         |_, _, _| {},
         || Some(hz),
     );
-    assert_eq!(first.cap.fps, hz / 3.0);
+    let divisor = if link.start.is_some() { 1.0 } else { 2.0 };
+    assert_eq!(first.cap.fps, hz / divisor);
     let limits = first.limits.unwrap();
     assert_eq!(limits.target, 170.0);
-    assert_eq!(limits.multiplier, if link.start.is_some() { 5 } else { 3 });
+    assert_eq!(limits.multiplier, if link.start.is_some() { 5 } else { 2 });
     assert_eq!(limits.capacity, 4);
 
-    // At 82 FPS the exact clock can use two slots. Without markers the
-    // search keeps three, since two at the old 170/3 cap cannot reach
-    // either refresh. An edit to 36 FPS requires four on both paths.
-    if kani::any() {
-        p.base_fps_cap = 36;
-        rate.reset_search();
-    }
+    // Changing the fixed limit cannot affect either Target FPS path.
+    p.base_fps_cap = any_up_to(1000) as u32;
+    assert_eq!(p.effective_cap(), 0);
     let next = Source {
         admitted: source.admitted + 1 + any_up_to(249_999_999),
         ..source
@@ -161,19 +158,10 @@ fn a_refresh_and_cap_edit_keep_the_right_divisor() {
         |_, _, _| {},
         || unreachable!(),
     );
-    let divisor = match (p.base_fps_cap, link.start) {
-        (36, _) => 4,
-        (_, Some(_)) => 2,
-        _ => 3,
-    };
     let limits = second.limits.unwrap();
     assert_eq!(limits.target, hz);
-    assert_eq!(second.cap.fps, hz / divisor as f64);
-    assert!(second.cap.fps <= p.base_fps_cap as f64);
-    assert_eq!(
-        limits.multiplier,
-        if link.start.is_some() { 5 } else { divisor }
-    );
+    assert_eq!(second.cap.fps, hz / divisor);
+    assert_eq!(limits.multiplier, if link.start.is_some() { 5 } else { 2 });
     assert_eq!(limits.capacity, 4);
 }
 

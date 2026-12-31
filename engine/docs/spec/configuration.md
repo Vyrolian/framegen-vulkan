@@ -11,7 +11,7 @@ The path is `FGVK_CONFIG`, or `framegen-vulkan/conf.toml` under the first of `XD
 - A value of a wrong type is an error for numbers and falls back to the default for switches and strings. The optional [pacing keys](../CONFIGURATION-REFERENCE.md#profile-settings) and [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) each fall back to their own default on a wrong type or an out-of-range value.
 - The default for every profile is Direct. Only `compatibility = true` selects Copy. A missing or non-boolean `buffer_copy` means Auto. The output choices are `auto`, `compute`, `dmabuf` and `graphics`. Copy queue choices are `auto`, `encode`, `transfer`, `compute` and `graphics`.
 - Accepted ranges: `multiplier` 2 to 5, `base_fps_cap` 0 to 1000, `target_output_fps` 0 or 30 to 1000, `flow_scale` 0.25 to 1, `pacing` only `none`. Anything else rejects the whole file.
-- With a target rate the multiplier counts as 5, which is the most that the models can make. The renderer uses only what the target needs. Changing the game FPS limit while a target is active restarts the multiplier search.
+- With a target rate the multiplier counts as 5, which is the most that the models can make. The renderer uses only what the target needs. `base_fps_cap` remains saved for fixed multipliers. Its effective value is zero during Target FPS, so edits to it cannot reset the target clock or multiplier search.
 
 ## Global settings
 

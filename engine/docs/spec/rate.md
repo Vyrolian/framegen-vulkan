@@ -8,7 +8,7 @@ When [Optimize game waits](waits.md#who-holds-the-game) is off, the policy never
 
 Read [the conventions](README.md#conventions) first. Divisions truncate, and `a ⊖ b` is a subtraction that stops at zero.
 
-The formulas below use the factory defaults. The profile’s [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) change only the named decisions. A manual divisor bypasses automatic selection and respects the minimum required by the game cap. The selected cap tolerance applies to both divisor selection and whole-source timing. With the long history or grid lock disabled, the free grid skips the ratio lock. With the short history disabled the target supplies the fallback interval. A zero hitch threshold retains only the pause test. Disabling admission correction makes the counted wait zero. Disabling rounding error decay leaves the bounded remainder intact.
+The formulas below use the factory defaults. The profile’s [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) change only the named decisions. A manual divisor bypasses automatic selection. The selected cap tolerance applies to both divisor selection and whole-source timing. With the long history or grid lock disabled, the free grid skips the ratio lock. With the short history disabled the target supplies the fallback interval. A zero hitch threshold retains only the pause test. Disabling admission correction makes the counted wait zero. Disabling rounding error decay leaves the bounded remainder intact.
 
 ## Source cap
 
@@ -38,7 +38,7 @@ Consequences that an implementation has to keep:
 
 ## The effective cap
 
-`AutoCap::step` runs once per present and combines three limits: the user's cap, the display and the target rate. Without a cap at the display rate, FIFO would block the output thread, and other modes would replace images nobody saw.
+`Profile::effective_cap` supplies the stored manual limit only when generation is active with a fixed multiplier. For Target FPS it always supplies zero. `AutoCap::step` still applies the target and display ceiling once per present. Without a cap at the display rate, FIFO would block the output thread, and other modes would replace images nobody saw.
 
 Inputs are `user` (whole FPS, 0 for none), `per_source` (the divisor for the game cap), `target` (outputs per second, if set) and `eligible` (generation is active).
 
@@ -68,21 +68,19 @@ The multiplier is fixed at 2 to 5 without a target. With a target it follows fro
 | Situation | Outputs per source | Source cap |
 | --- | --- | --- |
 | No target | The profile's multiplier | Display rate ÷ multiplier, or the user's lower cap |
-| Target, and the game uses the Reflex sleep call | 1 to 5 | Target divided by the [whole divisor](#even-real-frame-spacing). If no divisor fits, respect the user cap as described under [the beat](#the-beat). |
-| Target, without that call | 1 to 5 according to elapsed time and capacity | Target ÷ [automatic or manual divisor](#lowest-multiplier-for-a-target), subject to the user limit |
+| Target with exact Reflex starts | 1 to 5 | Effective target, with starts aligned to [the beat](#the-beat) |
+| Target without exact starts | 1 to 5 according to elapsed time and capacity | Effective target ÷ [automatic or manual divisor](#lowest-multiplier-for-a-target) |
 | Target, and `FGVK_TARGET_GRID=1` | As many as the grid needs | Target rate |
 
 The multiplier and the grid for a source use the same known refresh rate. Before the wait, limit the target to that refresh rate and choose the divisor once. The automatic cap can pick up a newer display limit during this present. Keep the original grid and divisor decision for this batch.
 
 ### Even real-frame spacing
 
-Target FPS keeps the target and favors a whole number of outputs per real frame. At a target of 170 with a user limit of 82, the smallest whole multiplier that can supply the target is 3. The cap becomes 170 ÷ 3. Any game or GPU stall can still change individual intervals. Fixed multipliers and the explicit `FGVK_TARGET_GRID=1` override have their own rules.
+Target FPS favors a whole number of outputs per real frame. Any game or GPU stall can still change individual intervals. Fixed multipliers and the explicit `FGVK_TARGET_GRID=1` override have their own rules.
 
-Find the first `d` from 1 to 5 with `target <= user * (1 + target/1e9) * d`. The extra nanosecond accounts for refresh period rounding. An unset user limit gives 1. With exact Reflex starts, use `d` as the cap divisor and stay on the output beat. If no divisor fits, keep the user limit and respect the five-output limit.
+With exact Reflex starts, the source cap divisor is 1. The game can use any eligible output slot. The [even grid](#even-grid) reserves the last available slot for the real frame, even after a late Reflex start.
 
-When a divisor fits, the [even grid](#even-grid) reserves the last available slot for the real frame, even after a late Reflex start.
-
-For the [multiplier search](#lowest-multiplier-for-a-target), the minimum is `max(2, d)` or 5 when no divisor fits. Immediately raise a multiplier below this minimum. Enforce the minimum after a target change and after undoing an increase. The whole-output clock still fills individual slow intervals and uses the existing recovery and timeout rules.
+Without exact starts the [multiplier search](#lowest-multiplier-for-a-target) uses a minimum divisor of 2. At 170 FPS this permits up to 85 game frames per second, even with a lower limit stored for fixed multipliers. The whole-output clock still fills individual slow intervals and uses the existing recovery and timeout rules.
 
 ### Lowest multiplier for a target
 
@@ -113,9 +111,9 @@ By default five group averages must agree on the direction of change, including 
 
 **Earlier recovery.** Count consecutive intervals with positive measured spare time whose individual `work` fits a faster cap under the same budget. A missing, busy, invalid or too slow interval ends the run. After 16 qualifying intervals use the smallest allowed divisor that covers even the slowest of them. The run can cross the boundary between two groups. For example, from 5× at 170 FPS a run averaging 8 ms with a peak of 16 ms can immediately reach 3×. A confirmed change from the averages takes precedence, including when the user selected one group. Reset the run on a cap or target change. Never accelerate a rollback, retry a rejected divisor or shorten confirmation for a lower game cap or missing measurements.
 
-**Missing timing.** Above the minimum divisor, count consecutive groups with no measurements, or with partial measurements whose measured intervals alone average fast enough for a smaller divisor. Use the existing confirmation length. If the full intervals also confirm a faster cap, apply that change normally. Otherwise switch to the minimum divisor and let [whole outputs](#whole-multiples) fill actual source intervals up to the available capacity. Keep all manual limits. This also covers a game that cannot provide measurements at the slower cap.
+**Missing timing.** Above the minimum divisor, count consecutive groups with no measurements, or with partial measurements whose measured intervals alone average fast enough for a smaller divisor. Use the existing confirmation length. If the full intervals also confirm a faster cap, apply that change normally. Otherwise switch to the minimum divisor and let [whole outputs](#whole-multiples) fill actual source intervals up to the available capacity. This also covers a game that cannot provide measurements at the slower cap.
 
-Stay in this fallback until a full confirmation period has at least one usable measurement per group and every group fits the minimum divisor. Resume ordinary selection at that same divisor. A returning measurement alone cannot trigger a new attempt at the slow cap. Target changes, live cap edits and exact simulation starts reset this fallback.
+Stay in this fallback until a full confirmation period has at least one usable measurement per group and every group fits the minimum divisor. Resume ordinary selection at that same divisor. A returning measurement alone cannot trigger a new attempt at the slow cap. Target changes and exact simulation starts reset this fallback.
 
 Some games wait for their own outputs. On an increase, remember the previous divisor and the original shortfall in slots, `load - current`. If the extra work consumes all the extra slots, the shortfall is at least as large as before. In that case recommend returning to the previous divisor during confirmation. A confirmed rollback rules out the rejected divisor until a different decision is confirmed or the selector resets. There is no periodic trial, retry timer or required percentage gain.
 
@@ -158,7 +156,7 @@ A restart forgets all arrivals but this one and all state below, and shows the r
 
 ### Whole multiples
 
-This is the normal mode without the Reflex sleep call. It also applies when a Reflex game has a separate source period. Every source ends on its real frame. The game cap divisor `D` sets the expected source period. Each source can use the full provisioned capacity immediately, including while a cap change awaits confirmation. A separately paced Reflex source uses 5 for `D`, measures simulation starts and ignores admission waits. `carry` starts at zero.
+This is the normal mode without exact simulation markers. Every source ends on its real frame. The game cap divisor `D` sets the expected source period. Each source can use the full provisioned capacity immediately, including while a cap change awaits confirmation. `carry` starts at zero.
 
 If [admission](frame.md#admission) blocks on a whole batch, the worker reports that batch's final scheduled slot. Count only the part of admission past that slot. Time before the slot can include genuine GPU work. The sample at the beginning of reservation excludes the later sleep for a present more than three intervals early. Without a blocking receive or a final slot, `wait` is zero.
 
@@ -184,7 +182,7 @@ samples = i / outputs for i in 1 .. outputs-1
 real    = true
 whole   = true
 early   = 0 if held, else step/2 - carry_before
-exact   = false for the display clock, including separately paced Reflex sources
+exact   = false for the display clock
 ```
 
 The interval bounds use unsigned nanoseconds. `due` and the arithmetic with `carry` are signed, with division truncating toward zero. Without admission waits, `covered = elapsed`. A genuinely slow game still gets credit for every nanosecond beyond the previous wait. The measured `elapsed` still determines the history, restart, beat and batch span for readiness. The even grid and exact source times skip this correction.
@@ -243,7 +241,7 @@ last  = (end if points > 0, else last) - span
 
 A point is added only if it lies more than `near` after the previous source, which was already on screen, and only up to the capacity. Its sample is `point / span`.
 
-For exact simulation starts with a [whole divisor](#even-real-frame-spacing), keep the output count, deadlines and next grid point. Leave an empty batch empty. If the last slot held a generated image, replace it with the real image and distribute the remaining samples evenly. If the last slot already held the real image, keep the grid samples for FIFO, FIFO_RELAXED or a manual cap. Otherwise distribute them evenly.
+For exact simulation starts on the [even grid](#even-real-frame-spacing), keep the output count, deadlines and next grid point. Leave an empty batch empty. If the last slot held a generated image, replace it with the real image and distribute the remaining samples evenly. If the last slot already held the real image, keep the grid samples for FIFO or FIFO_RELAXED. Otherwise distribute them evenly.
 
 Even spacing uses the [fixed plan](#fixed-plans) for `n - 1` generated samples when there are `n` outputs including the real image. A single generated image therefore represents the midpoint even when both simulation markers arrived slightly late.
 
@@ -251,9 +249,9 @@ If the outputs of a batch were not shown as planned (recovery, warm-up, a refuse
 
 ### The beat
 
-Normally the Reflex beat aligns game starts with the output grid. A manual limit of 1 to 3 FPS exceeds the 250 ms beat budget, so it leaves the normal limiter in charge. If no [whole divisor](#even-real-frame-spacing) fits and the user cap does not divide the effective target exactly, pace known starts at `ceil(1e9 / cap)` nanoseconds instead. The first start without a prior beat is immediate. Later starts use the greater of now and the previous start plus this period. A late start therefore does not miss a whole extra period. Use [whole outputs](#whole-multiples) to fill the display slots.
+The Reflex beat aligns game starts with the output grid. A fixed-mode FPS limit, including one below 4 FPS, cannot disable the beat or add another source period.
 
-For all other sources with an active Reflex beat, publish the following schedule.
+For sources with an active Reflex beat, publish the following schedule.
 
 ```text
 origin = latest source + last            the last output on the grid
@@ -265,7 +263,7 @@ In FIFO and FIFO_RELAXED with a whole divisor and exact simulation starts, remem
 
 The manual wake cutoff is measured in 256ths of a step, at most 16. Zero also suppresses the adaptive allowance. The wake advance and extra allowance can be scaled down separately after calculating their upper bounds. Turning off even interpolation retains measured sample positions for batches already ending on real frames. It leaves the frame count and deadlines unchanged.
 
-`Beat::start(now)` uses the ordinary cutoff with `extra = 0`. For an uncapped, non-FIFO target with exact simulation markers, `start_with_markers` can accept a slightly later wake on the same beat. This only applies when `least = 1` and the user has set no base FPS limit. A game can still call Reflex sleep when its low latency mode is off.
+`Beat::start(now)` uses the ordinary cutoff with `extra = 0`. For a non-FIFO target with exact simulation markers, `start_with_markers` can accept a slightly later wake on the same beat. This only applies when `least = 1`. A game can still call Reflex sleep when its low latency mode is off.
 
 When the [layer controls the Reflex wait](waits.md#reflex-limiter), compute the ordinary start first, including its cutoff and marker allowance. For `least = 1` on the grid, a later GPU forecast can choose a later slot. Round the distance from the ordinary grid point to the nearest whole number of steps, with ties going to the earlier point. Apply marker lead to the chosen point and keep the ideal point for subsequent frames. A proposal may only delay the ordinary start, must fit the actual wait timeout and must stay within the 250 ms prediction bound. Otherwise use the ordinary decision. A forecast never changes a failed semaphore wait into a successful one.
 

@@ -79,7 +79,7 @@ With optimized waits disabled, skip the Reflex lookup in step 3 and the limiter 
 7. `interval = trunc(1e9 / cap)`, or zero. Run the [source cap](rate.md#source-cap) with the arrival as `now`.
 8. Find the [holder](waits.md#who-holds-the-game) of the game. Unless that is `Present`, the present does not wait for the deadline. If the holder is `Driver`, the game [tells when it reads its input](waits.md#games-that-tell-when-they-read-their-input), or its token is [active](waits.md#when-the-game-is-held-by-its-own-wait), a present more than three intervals early still sleeps here, until three intervals before its deadline.
 9. `delayed` is true if there is a cap, generation is active, and the holder is `Wait` or `Present`. Then the [release controller](waits.md#release-controller) moves the release point later.
-10. Decide the [target rate batch](rate.md#grid-of-a-target-rate) from `started` or, without it, from present entry before admission. A separate Reflex source period uses whole outputs with known simulation starts. Count blocked admission past the last slot only for whole outputs measured at present entry, using the time before step 8. Restart the grid when switching timestamp sources. The worker uses the reservation time to decide when outputs can leave.
+10. Decide the [target rate batch](rate.md#grid-of-a-target-rate) from `started` or, without it, from present entry before admission. Count blocked admission past the last slot only for whole outputs measured at present entry, using the time before step 8. Restart the grid when switching timestamp sources. The worker uses the reservation time to decide when outputs can leave.
 
 The present waits for its deadline only if there is a cap, the holder is `Present`, and the deadline is still ahead.
 

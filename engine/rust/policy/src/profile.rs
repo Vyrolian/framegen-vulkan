@@ -189,8 +189,10 @@ impl<'a> Profile<'a> {
     pub fn active(self) -> bool {
         self.startup.provisioned && self.enabled
     }
+    /// The saved manual limit belongs to fixed multipliers. Target FPS sets
+    /// its own source rate, including while switching presentation modes.
     pub fn effective_cap(self) -> u32 {
-        if self.active() {
+        if self.active() && self.resources.target == 0 {
             self.base_fps_cap
         } else {
             0

@@ -48,7 +48,7 @@ The sidebar opens **Game profiles**, **Global settings**, **Log analyzer** and *
 | Games | Lists the `active_in` entries. Type an executable name and press Add, or choose Pick running… to add a program that is running now. The × button removes an entry. |
 | Frame generation | `Off`, a fixed `2x` to `5x` multiplier or `Target FPS`. |
 | Flow scale | `flow_scale` from 25% to 100%, shown while Use Lossless Scaling is checked. Higher values track motion more precisely and cost more GPU time. |
-| FPS limit | Optional real-FPS cap, stored as `base_fps_cap`. Turn it off to remove the manual cap. |
+| FPS limit | Optional real-FPS cap for fixed multipliers, stored as `base_fps_cap`. Target FPS hides this control and ignores its value. Switching back restores it. |
 | Performance mode | `performance_mode` for the selected profile, shown while Use Lossless Scaling is checked. |
 | Use Lossless Scaling | `optical_flow = false` for the selected profile. Applies to a running game. |
 | FP16 | `allow_fp16` for the selected profile. Off uses FP32. When enabled, the renderer checks whether the game's GPU supports FP16. Speed depends on the model and GPU. Restart the game to apply. |
@@ -61,7 +61,7 @@ Typed values apply when you press Enter or leave the field. Sliders apply when y
 
 **Target FPS** (`target_output_fps`) sets the requested output rate. Reflex games can start on the output grid. Other games use a source cap and adjust the multiplier as the load changes. Set the target at or below your display's refresh rate and turn off in-game VSync. Target FPS uses more GPU memory and can add delay compared with a fixed multiplier.
 
-Target FPS favors even real-frame spacing. With a target of 170 and a game limit of 82, it aims for 56.7 game frames per second at 3×. A limit of 85 allows 2× at the same target. This can lower game FPS and increase latency. A slow game, a lower display ceiling, or a limit below one fifth of the target can still prevent reaching the requested rate.
+In **Target FPS**, set the FPS you want on screen. FGVK chooses how many frames to generate, up to 5×. The saved fixed-mode limit has no effect, even if you set it before switching modes. The display refresh rate and the game's own limits can still restrict output.
 
 ### Advanced options
 
@@ -77,13 +77,13 @@ Open **Global settings** in the sidebar. Changes apply to all games on their nex
 
 Under **Global settings → Manual pacing**, expand a group to adjust its [individual controls](CONFIGURATION-REFERENCE.md#manual-pacing). Switches use checkboxes. A scrollbar appears when a dropdown has more choices than fit in the menu. Switching modes keeps each mode’s values. Hover over a control to see its effect. A changed group shows a count. Each changed control has its own Reset button.
 
-**Game waits → Optimize game waits** is on by default. Turn it off to let the game and driver decide when to sample input. FGVK leaves Reflex and Anti-Lag timing alone and stops extending the game’s waits. It still enforces the game FPS limit and display cap at present, spaces the output frames and waits for images to be safe to use. Target FPS uses the ordinary game rate divisor and presentation times. This can change game FPS and input latency. The disabled controls keep their saved values. Restart the game to apply.
+**Game waits → Optimize game waits** is on by default. Turn it off to let the game and driver decide when to sample input. FGVK leaves Reflex and Anti-Lag timing alone and stops extending the game’s waits. It still enforces the applicable source cap at present, spaces the output frames and waits for images to be safe to use. Target FPS uses the ordinary game rate divisor and presentation times. This can change game FPS and input latency. The disabled controls keep their saved values. Restart the game to apply.
 
 **Fixed spacing** applies to fixed 2× through 5×. **Frame interval history** sets how many recent frame intervals to use when estimating the next one. **Midpoint correction** uses recent presentation durations for real and generated frames separately to center generated frames. Choose **Off** to disable that adjustment. Each history accepts Off or 1 to 32 samples and defaults to four. One uses the latest measurement without averaging. With frame interval history off, only the effective game or display cap provides spacing. With no cap, outputs may arrive together. A long history smooths noise but can lag behind changes in the game.
 
 **Frame interval source** defaults to **G1**, which measures when the GPU finishes the first generated frame. **Real** measures when the GPU finishes the source copy. Both apply at fixed 2×–5× with frame interval history enabled and generation on the game queue, including FIFO and FIFO_RELAXED. FGVK still waits for each generated frame before showing it. If GPU timestamps are unavailable it uses the worker's observations.
 
-Under **Target FPS · rate selection**, **Game rate divisor** applies when exact simulation timing is missing. A manual divisor of 2× at 170 FPS aims for 85 game FPS, subject to your game FPS limit. If a heavy scene reduces the game to 34 FPS, each frame can immediately use four generated images to keep the 170 FPS target. Below 34 game FPS even five outputs per game frame cannot sustain 170 FPS. A slower display, late images or a blocked present can also reduce the displayed rate.
+Under **Target FPS · rate selection**, **Game rate divisor** applies when exact simulation timing is missing. A manual divisor of 2× at 170 FPS aims for 85 game FPS. If a heavy scene reduces the game to 34 FPS, each frame can immediately use four generated images to keep the 170 FPS target. Below 34 game FPS even five outputs per game frame cannot sustain 170 FPS. A slower display, late images or a blocked present can also reduce the displayed rate.
 
 Auto uses the time the game and GPU need. **Confirm rate change** defaults to 80 game frames for decisions based on average load. Auto starts counting immediately after a cap change. It can raise the game cap after 16 consecutive frames with measured spare time if even the slowest fits the faster rate. There are no scheduled attempts to run faster.
 
@@ -91,13 +91,13 @@ Auto uses the time the game and GPU need. **Confirm rate change** defaults to 80
 
 Under **Target FPS · output timing**, **Recovery limit** controls how quickly the renderer removes delay above the measured reserve, with or without Reflex. The default 1% allows a temporary speedup to 161.6 FPS at a 160 FPS target. That saves up to 62 µs per output. Set 0% to disable recovery. At the FIFO refresh limit, the display cannot run faster, so queued delay may persist. Recovery leaves the game clock alone. The older `pacing_delay_decay` setting is ignored.
 
-If timing goes missing for a full confirmation period, Auto releases the cap it inferred from a heavy scene. The game can return to half the target, subject to your FPS limit and the whole divisor it requires. The renderer fills the gaps with up to four generated frames. Real frames can be less evenly spaced during this fallback. Manual divisors and exact Reflex timing keep their usual behavior. **Target FPS · source timing** and **Target FPS · output timing** control frame measurements and the output schedule separately.
+If timing goes missing for a full confirmation period, Auto releases the cap it inferred from a heavy scene. The game can return to half the target. The renderer fills the gaps with up to four generated frames. Real frames can be less evenly spaced during this fallback. Manual divisors and exact Reflex timing keep their usual behavior. **Target FPS · source timing** and **Target FPS · output timing** control frame measurements and the output schedule separately.
 
 With VSync enabled, the requested target still applies up to the detected refresh rate. On a fixed 240 Hz display, 120 FPS can use every second refresh. At 160 FPS the requested 6.25 ms interval spans one and a half refreshes, so the display may alternate between one and two refreshes per frame.
 
-Under **Target FPS · simulation**, **Compensate for simulation start delay** shortens a long wait after missing a slot to allow time for the game to begin simulation. **Allow extra time for late wakes** lets the game continue immediately just past the normal cutoff when recent simulation starts leave enough room. Both use **Wake history** and require exact simulation markers, no game FPS limit and a non-FIFO output.
+Under **Target FPS · simulation**, **Compensate for simulation start delay** shortens a long wait after missing a slot to allow time for the game to begin simulation. **Allow extra time for late wakes** lets the game continue immediately just past the normal cutoff when recent simulation starts leave enough room. Both use **Wake history** and require exact simulation markers and a non-FIFO output.
 
-**FGVK controls Reflex sleep** defaults to On. With GPU prediction enabled, eligible uncapped Target FPS sessions use FGVK’s predicted wake time. Turn it off to leave the sleep to NVIDIA. The panel dims **FGVK driver cap** and **Reflex headroom** when both FGVK sleep control and GPU prediction are enabled, regardless of individual profile limits. Turning off the driver cap also dims headroom. Games that fall back to NVIDIA timing still use the saved driver settings. Headroom raises the driver cap by the selected percentage while the display target stays the same.
+**FGVK controls Reflex sleep** defaults to On. With GPU prediction enabled, eligible Target FPS sessions use FGVK’s predicted wake time. Turn it off to leave the sleep to NVIDIA. The panel dims **FGVK driver cap** and **Reflex headroom** when both FGVK sleep control and GPU prediction are enabled, regardless of individual profile limits. Turning off the driver cap also dims headroom. Games that fall back to NVIDIA timing still use the saved driver settings. Headroom raises the driver cap by the selected percentage while the display target stays the same.
 
 **Reset pacing to defaults** restores the manual controls, both four-sample histories, both wake switches, eight frames of wake history and 8% headroom for every profile. It leaves all output and copy choices intact.
 
@@ -124,7 +124,7 @@ Enable `frame_generation_provisioned` before launching to allow Frame Generation
 | Setting | What it does |
 | --- | --- |
 | `multiplier` | Fixed output multiplier, 2–5. Start at 2. |
-| `base_fps_cap` | Limits real FPS. Off adds no manual cap. |
+| `base_fps_cap` | Limits real FPS with a fixed multiplier. Target FPS ignores the saved value. |
 
 Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_auto_base_fps_cap`, `adaptive_fractional_real_frame_priority`, `adaptive_target_refresh_rate`, `target_fps`, `dynamic_cadence_recovery`, and `dynamic_cadence_probe_interval_seconds`. These keys are accepted and ignored: a profile with `adaptive = true` runs Fixed with its `multiplier`, and framegen-vulkan does not write them.
 

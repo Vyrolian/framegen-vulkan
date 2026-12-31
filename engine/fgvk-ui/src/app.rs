@@ -473,9 +473,6 @@ impl App {
 
         section(ui, "Frame generation");
         self.frame_generation(ui, profile);
-
-        ui.add_space(6.0);
-        self.fps_limit(ui, profile);
     }
 
     /// Saves the selected profile's name when it differs from the remembered one. This runs after
@@ -689,6 +686,32 @@ mod tests {
             dll: None,
             allow_fp16: false,
             optical_flow: true,
+        }
+    }
+
+    #[test]
+    fn target_fps_hides_the_fixed_limit_and_clears_its_drafts() {
+        let ctx = egui::Context::default();
+        let themes = Catalog::open(Err(String::new()), Err(String::new()));
+        theme::apply(&ctx, &themes.palette());
+        let mut app = App::new(Err(String::new()), None, Err(String::new()), themes);
+        let mut game = profile("Game");
+        game.base_fps_cap = 50;
+        app.fps_text = Some("70".into());
+        app.fps_slider = Some(70);
+        for target in [160, 0] {
+            game.target = target;
+            let mut out = ctx.run_ui(Default::default(), |ui| app.frame_generation(ui, &game));
+            out.textures_delta.clear();
+            let shown = |name| {
+                out.shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name))
+            };
+            assert_eq!(shown("FPS limit"), target == 0);
+            assert_eq!(shown("FPS on screen"), target != 0);
+            assert!(app.fps_text.is_none() && app.fps_slider.is_none());
+            assert_eq!(game.base_fps_cap, 50);
         }
     }
 

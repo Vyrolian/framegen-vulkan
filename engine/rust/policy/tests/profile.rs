@@ -346,7 +346,7 @@ fn transient_reload_strings_can_expire_before_commit() {
 }
 
 #[test]
-fn a_target_cap_change_is_live_without_a_new_generator() {
+fn editing_the_saved_fixed_cap_does_not_restart_target_pacing() {
     let mut before = GROW;
     before.resources.target = 170;
     let after = Profile {
@@ -356,7 +356,25 @@ fn a_target_cap_change_is_live_without_a_new_generator() {
     let edit = before.update(after, before.demand());
     assert_eq!(edit.applied, after);
     assert_eq!(edit.replacement, Replacement::None);
-    assert!(edit.cap_changed && !edit.multiplier_changed);
+    assert_eq!(edit.applied.effective_cap(), 0);
+    assert!(!edit.cap_changed && !edit.multiplier_changed);
+}
+
+#[test]
+fn fixed_limit_follows_the_applied_mode_through_both_live_handoffs() {
+    let mut rt = Runtime::new(BASE, CAPACITY, Lease(0));
+    let mut target = GROW;
+    target.resources.target = 160;
+    for (revision, next, old_cap, new_cap) in [(1, target, 60, 0), (2, BASE, 0, 60)] {
+        let now = revision * 1000 * MS;
+        let edit = rt.edit(now, next, revision);
+        assert_eq!(edit.update.replacement, Replacement::Private);
+        assert_eq!(rt.applied().effective_cap(), old_cap);
+        let outcome = rt.poll(now + 500 * MS, |_| Ok::<_, ()>(Lease(1)), |_| Drain::Idle);
+        assert!(matches!(outcome, Handoff::Committed { .. }));
+        assert_eq!(rt.applied().effective_cap(), new_cap);
+        assert_eq!(rt.applied().base_fps_cap, 60);
+    }
 }
 
 #[test]

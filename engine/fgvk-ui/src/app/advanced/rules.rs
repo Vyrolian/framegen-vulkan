@@ -23,13 +23,13 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
         IdleShare => ("GPU idle target", "Aim for one GPU starvation event in this many frames. A larger denominator favors keeping the GPU busy."),
         SpreadFloor => ("Minimum variation", "Minimum variation used when adjusting the GPU prediction margin."),
         OwnWait => ("Learn game waits", "Adapt to games that wait for GPU work before handing over a frame."),
-        ReflexPredict => ("FGVK controls Reflex sleep", "Use GPU prediction to time the game’s wake when Reflex is active, the game has no FPS cap and VSync is off. Off leaves sleep timing to NVIDIA. Both modes keep the output target."),
+        ReflexPredict => ("FGVK controls Reflex sleep", "Use GPU prediction to time the game’s wake when Reflex is active and VSync is off. Off leaves sleep timing to NVIDIA. Both modes keep the output target."),
         ReflexLimit => ("FGVK driver cap", "Apply an additional cap when NVIDIA controls Reflex sleep. Off preserves the game’s own request."),
         Cutoff => ("Normal wake cutoff", "How late a game can wake and still use the current slot, before any adaptive allowance. Off requires an on-time wake."),
         LeadGain => ("Early release strength", "Use this share of the measured simulation delay when shortening a long hold."),
         GraceGain => ("Late wake allowance", "Use this share of the extra time left for a slightly late wake."),
         EvenSamples => ("Even interpolation", "When simulation follows the target clock, evenly space the motion between two real frames. Off uses measured sample positions."),
-        Multiplier => ("Game rate divisor", "Without exact simulation markers, divide the target by this number to cap the game. Auto adjusts the divisor to the measured load. Lower game limits still apply. A slow frame can still use up to four generated images."),
+        Multiplier => ("Game rate divisor", "Without exact simulation markers, divide the target by this number to cap the game. Auto adjusts the divisor to the measured load. A slow frame can still use up to four generated images."),
         Confirm => ("Confirm rate change", "How long to confirm a rate change from average load. Auto can raise game FPS after 16 consecutive frames with measured spare time if even the slowest fits the faster rate."),
         Tolerance => ("Cap tolerance", "Allow this much extra game time before lowering the cap. A confirmed increase must fit the faster rate. Early increases need this much spare time on every frame."),
         Short => ("Recent intervals", "Estimate the current sustainable rate over this many source intervals. Off skips the short average."),
@@ -187,10 +187,7 @@ fn simulation(ui: &mut Ui, t: &mut Tuning) {
             "Driver cap and headroom only apply when NVIDIA controls sleep.",
         );
     } else if t.rules[ReflexPredict] != 0 {
-        super::hint(
-            ui,
-            "FGVK controls sleep only for uncapped games with GPU prediction enabled.",
-        );
+        super::hint(ui, "FGVK needs GPU prediction to control Reflex sleep.");
     }
     ui.add_enabled_ui(!predict, |ui| row(ui, &mut t.rules, ReflexLimit));
     ui.add_enabled_ui(!predict && t.rules[ReflexLimit] != 0, |ui| {
@@ -202,10 +199,7 @@ fn simulation(ui: &mut Ui, t: &mut Tuning) {
             |n| format!("{n}%"),
         );
     });
-    super::hint(
-        ui,
-        "Wake adjustments need Reflex timing, no game FPS cap and VSync off.",
-    );
+    super::hint(ui, "Wake adjustments need Reflex timing and VSync off.");
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut t.early_wake, "Compensate for simulation start delay")
             .on_hover_text("After a missed slot, shorten a long wait by part of the measured delay between releasing the game and starting simulation.");

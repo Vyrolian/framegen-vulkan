@@ -461,7 +461,8 @@ fn a_saved_spacing_switch_cannot_override_target_pacing() {
     let plain = Config::parse(profile).unwrap();
     let expected = plain.entries()[0].profile();
     assert_eq!(expected.resources.target, 170);
-    assert_eq!(expected.effective_cap(), 82);
+    assert_eq!(expected.base_fps_cap, 82);
+    assert_eq!(expected.effective_cap(), 0);
     for value in ["true", "false", "'wrong'"] {
         let saved = Config::parse(&format!("{profile}steady_real_frames={value}\n")).unwrap();
         assert_eq!(saved.entries()[0].profile(), expected);

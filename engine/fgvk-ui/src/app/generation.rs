@@ -47,7 +47,14 @@ impl App {
             let result = self.config.set_output_mode(&profile.key, mode, fps);
             self.report(result);
         }
-        self.target_rate(ui, profile, on_target);
+        self.target_rate(ui, profile, on_target && target);
+        if target {
+            self.fps_text = None;
+            self.fps_slider = None;
+        } else {
+            ui.add_space(6.0);
+            self.fps_limit(ui, profile);
+        }
     }
 
     /// The rate under a selected Target FPS button.
@@ -105,7 +112,7 @@ impl App {
         }
     }
 
-    pub(super) fn fps_limit(&mut self, ui: &mut Ui, profile: &Profile) {
+    fn fps_limit(&mut self, ui: &mut Ui, profile: &Profile) {
         let shown_on = profile.base_fps_cap > 0;
         let mut on = shown_on;
         if ui.checkbox(&mut on, "FPS limit").changed() {

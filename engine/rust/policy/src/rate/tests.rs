@@ -188,7 +188,7 @@ impl Limiter for Starts {
 #[test]
 fn game_controlled_waits_keep_the_output_clock_and_never_schedule_reflex() {
     for fifo in [false, true] {
-        for (target, user, cap) in [(0, 0, 80.), (0, 60, 60.), (160, 0, 80.), (160, 40, 40.)] {
+        for (target, user, cap) in [(0, 0, 80.), (0, 60, 60.), (160, 0, 80.), (160, 40, 80.)] {
             let mut p = profile(target, user);
             p.resources.multiplier = if target == 0 {
                 Multiplier::Two
@@ -237,7 +237,7 @@ fn game_controlled_waits_keep_the_output_clock_and_never_schedule_reflex() {
 }
 
 #[test]
-fn explicit_multiplier_and_driver_cap_preserve_the_other_limits() {
+fn target_divisor_and_driver_cap_are_independent_of_the_saved_fixed_limit() {
     let markers = Starts::default();
     for selection in 1..=4 {
         for cap in [0, 40] {
@@ -249,7 +249,7 @@ fn explicit_multiplier_and_driver_cap_preserve_the_other_limits() {
                 .set(Rule::Multiplier, selection);
             profile.startup.tuning.rules.set(Rule::ReflexLimit, 0);
             let mut rate = Rate::new(Multiplier::Five);
-            let divisor = (selection + 1).max(if cap == 40 { 4 } else { 2 });
+            let divisor = selection + 1;
             for _ in 0..3 {
                 let goal = rate.limit(
                     profile,
@@ -443,7 +443,7 @@ fn recovery_limit_only_affects_output_spacing() {
 #[test]
 fn losing_all_timing_after_a_heavy_scene_releases_only_the_inferred_cap() {
     for fifo in [false, true] {
-        for (user, manual, fastest) in [(0, 0, 2), (82, 0, 3), (0, 4, 5)] {
+        for (user, manual, fastest) in [(0, 0, 2), (82, 0, 2), (0, 4, 5)] {
             let mut profile = profile(170, user);
             profile.startup.tuning.rules.set(Rule::Multiplier, manual);
             let mut rate = Rate::new(Multiplier::Five);
@@ -491,7 +491,7 @@ fn losing_all_timing_after_a_heavy_scene_releases_only_the_inferred_cap() {
             if manual == 0 {
                 // Ten seconds at 35 real FPS still cover the 170 FPS grid.
                 assert!(counted.abs_diff(1700) <= 1, "{counted}");
-                assert_eq!(changes, if user == 0 { 2 } else { 3 });
+                assert_eq!(changes, 2);
             }
         }
     }
@@ -577,13 +577,13 @@ fn fifo_keeps_a_lower_target_with_and_without_simulation_markers() {
 
 #[test]
 fn refreshed_cap_and_grid_change_on_their_own_boundaries() {
-    // At 170 Hz a manual limit of 82 takes three steps. At 120 Hz it takes two.
+    // The new refresh limits the source immediately. The grid follows a frame later.
     let p = profile(170, 82);
     let mut rate = Rate::new(p.resources.multiplier);
     let starts = Starts::default();
     for (marker, fps, step) in [
-        (1_000_000_000, 40.0, 5_882_352),
-        (1_025_000_000, 60.0, 8_333_333),
+        (1_000_000_000, 120.0, 5_882_352),
+        (1_025_000_000, 120.0, 8_333_333),
     ] {
         let source = Source {
             at: Time::from_ns(marker + 3_000_000),
@@ -792,7 +792,8 @@ fn play(target: u32, cap: u32, path: Scenario, noise: &mut Noise) -> u64 {
 
 // Originally recorded from the dispatch planner at 8ed60dba. The fallback
 // columns now reflect passive rate selection without cap trials.
-// Each row holds the target, manual cap, then one checksum per path in order.
+// Each row holds the target, saved fixed cap, then one checksum per path.
+// Only fixed intervals, including frames 510..540, apply the saved cap.
 #[test]
 fn rate_decisions_match_the_recorded_renderer() {
     let mut rows = include_str!("../../tests/golden/rate.txt").lines();
