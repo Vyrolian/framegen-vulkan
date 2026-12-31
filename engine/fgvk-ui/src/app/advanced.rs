@@ -132,6 +132,10 @@ impl App {
             ui,
             "Applies to all game profiles. Restart running games to use changes.",
         );
+        hint(
+            ui,
+            "Changing these settings is not recommended unless you experience issues.",
+        );
         section(ui, "Frame output");
         let live = self.live.routes.filter(|v| {
             settings

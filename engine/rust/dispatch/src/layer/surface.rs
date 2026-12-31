@@ -44,17 +44,21 @@ pub(super) struct Origins {
 }
 
 impl Origins {
-    pub fn new(independent: bool) -> Self {
+    pub fn new(independent: bool, live_readings: Option<bool>) -> Self {
         let wine = independent
             && fgvk_config::Identity::read(Path::new("/proc/self"))
                 .wine
                 .is_some_and(|name| !name.is_empty());
         Self {
             wine,
-            capture: Default::default(),
+            capture: trace::Capture::new(live_readings),
             surfaces: (wine || independent && super::LAUNCHER.get().is_some())
                 .then(Default::default),
         }
+    }
+
+    pub(super) fn gpu_enabled(&self) -> bool {
+        self.capture.gpu_enabled()
     }
 
     pub fn wine_wayland(&self, surface: vk::SurfaceKHR) -> bool {

@@ -39,6 +39,8 @@ impl std::error::Error for Error {}
 pub struct Entry {
     pub name: String,
     pub active_in: Vec<String>,
+    /// Missing on profiles that inherit the legacy launcher switch.
+    pub live_readings: Option<bool>,
     gpu: Option<String>,
     dll: Option<String>,
     // The owned strings above are borrowed only while projecting a snapshot.
@@ -188,6 +190,7 @@ fn parse_entry(
     Ok(Entry {
         name: string("name").unwrap_or("unnamed").to_owned(),
         active_in,
+        live_readings: table.get("live_readings").and_then(Item::as_bool),
         gpu: string("gpu").filter(|s| !s.is_empty()).map(String::from),
         dll: dll.filter(|s| !s.is_empty()).map(String::from),
         values: validate(values, string("pacing").unwrap_or("none"))?,
@@ -283,6 +286,7 @@ impl Config {
         let entry = Entry {
             name: "(environment)".into(),
             active_in: vec![],
+            live_readings: None,
             gpu: get("FGVK_GPU"),
             dll,
             values: validate(values, get("FGVK_PACING").as_deref().unwrap_or("none"))?,

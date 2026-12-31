@@ -174,6 +174,7 @@ impl State {
                         barriers.layouts.clone(),
                         instance.independent,
                         profiles,
+                        instance.origins.gpu_enabled(),
                     )?)
                 } else {
                     None

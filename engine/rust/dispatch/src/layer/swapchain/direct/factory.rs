@@ -262,6 +262,7 @@ impl Factory {
         layouts: Arc<Layouts>,
         independent: bool,
         profiles: Option<Profiles>,
+        gpu_enabled: bool,
     ) -> Result<Arc<Self>> {
         let queues = created.queues.as_ref().ok_or(UNSUPPORTED)?;
         let present = queues.private_present().ok_or(UNSUPPORTED)?;
@@ -345,14 +346,18 @@ impl Factory {
                 get_proc: lower.get_proc,
                 host: support::Host::load(instance, physical, lower),
                 feed,
-                clock: gpu::Clock::load(
-                    instance,
-                    physical,
-                    lower,
-                    [family, compute],
-                    wsi_copy,
-                    created.host_query_reset,
-                ),
+                clock: if gpu_enabled {
+                    gpu::Clock::load(
+                        instance,
+                        physical,
+                        lower,
+                        [family, compute],
+                        wsi_copy,
+                        created.host_query_reset,
+                    )
+                } else {
+                    None
+                },
                 interrupt: Arc::new(Mutex::new(interrupt)),
                 device,
                 lateness: support.lateness(),

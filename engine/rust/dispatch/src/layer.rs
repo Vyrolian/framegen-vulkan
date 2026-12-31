@@ -407,7 +407,10 @@ unsafe extern "system" fn create_instance(
                         key,
                         Instance {
                             lower,
-                            origins: surface::Origins::new(independent),
+                            origins: surface::Origins::new(
+                                independent,
+                                profiles.as_ref().and_then(|p| p.live_readings),
+                            ),
                             private_probe,
                             independent,
                             profiles,
@@ -549,7 +552,7 @@ unsafe extern "system" fn create_device(
                                     || p.startup.startup.tuning.cadence_history != 0)
                         }),
                     sleet,
-                    host_query_reset: surface::Trace::gpu_enabled(),
+                    host_query_reset: state.origins.gpu_enabled(),
                     native_fallback: launcher,
                 }),
             };

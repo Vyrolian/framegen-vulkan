@@ -176,6 +176,8 @@ pub struct ProfileKey {
 pub struct Profile {
     pub key: ProfileKey,
     pub active_in: Vec<String>,
+    /// Old profiles without a choice inherit the launcher's live switch.
+    pub live_readings: Option<bool>,
     pub mode: Mode,
     pub flow_scale: f64,
     pub base_fps_cap: i64,
@@ -471,6 +473,12 @@ impl Config {
         })
     }
 
+    pub fn set_live_readings(&mut self, key: &ProfileKey, enabled: bool) -> Result<(), String> {
+        self.edit_profile(key, |table| {
+            set_value(table, "live_readings", Value::from(enabled));
+        })
+    }
+
     pub fn set_optical_flow(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
         self.edit_profile(key, |table| {
             set_value(table, "optical_flow", Value::from(value));
@@ -689,6 +697,7 @@ fn new_profile(name: &str) -> Table {
     table.insert("name", value(name));
     table.insert("active_in", value(Array::new()));
     table.insert("frame_generation_enabled", value(true));
+    table.insert("live_readings", value(false));
     table.insert("multiplier", value(DEFAULT_MULTIPLIER));
     table.insert("flow_scale", value(DEFAULT_FLOW_SCALE));
     table.insert("base_fps_cap", value(0_i64));
@@ -784,6 +793,7 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
             name: profile_name(table).to_owned(),
         },
         active_in: read_active_in(table.get("active_in")),
+        live_readings: table.get("live_readings").and_then(Item::as_bool),
         mode: Mode::from_settings(enabled, int_or(table, "multiplier", DEFAULT_MULTIPLIER)),
         flow_scale: float_or(table, "flow_scale", DEFAULT_FLOW_SCALE),
         base_fps_cap: int_or(table, "base_fps_cap", 0),
@@ -1448,6 +1458,22 @@ mod tests {
         )
         .expect("write fixture");
         assert_eq!(read().profiles[0].last_target, DEFAULT_TARGET);
+    }
+
+    #[test]
+    fn live_readings_only_change_the_chosen_profile() {
+        let path = temp_dir("live-profile").join(FILE_NAME);
+        fs::write(&path, BASE).unwrap();
+        let mut config = Config::open(Ok(path.clone()));
+        let other = config.add_profile("Other", None).unwrap();
+        let old = key(0, "Alpha");
+        assert_eq!(ready(&config).profiles[0].live_readings, None);
+        assert_eq!(ready(&config).profiles[1].live_readings, Some(false));
+        config.set_live_readings(&other, true).unwrap();
+        config.set_live_readings(&old, false).unwrap();
+        let profiles = ready(&Config::open(Ok(path))).profiles;
+        assert_eq!(profiles[0].live_readings, Some(false));
+        assert_eq!(profiles[1].live_readings, Some(true));
     }
 
     #[test]

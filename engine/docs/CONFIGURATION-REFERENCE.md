@@ -48,6 +48,7 @@ If an older file has `dll`, `optical_flow` or `allow_fp16` under `[global]`, tho
 | `dll` | Unset | Absolute path to `Lossless.dll`. Required for Lossless Scaling. Applies to a running game. |
 | `optical_flow` | `true` | Built-in optical flow with fixed 100% Flow Scale. `false` selects Lossless Scaling and uses the profile's Lossless settings. Applies to a running game. |
 | `allow_fp16` | `false` | Defaults to FP32. Set `true` to request FP16 for the optical-flow coarse search and compatible LSFG models. The renderer uses FP32 when the GPU lacks the feature or the `Lossless.dll` has no FP16 models. Requires restart. |
+| `live_readings` | `false` for new profiles | Enables **Log analyzer → Live readings** for this game at startup. An omitted key inherits the legacy launcher setting. An explicit `FGVK_LIVE_READINGS=0` or `1` overrides both. |
 | `base_fps_cap` | `0` | Real-frame cap; `0` disables it. With Frame Generation on, the minimum frame interval a Reflex-enabled game requests is raised to this cap's interval, so the game holds the cap itself. With Frame Generation on, an AMD anti-lag `maxFPS` the game sets is limited to this cap, rounded up. |
 
 HDR10/PQ swapchains (`A2B10G10R10_UNORM_PACK32` or `A2R10G10B10_UNORM_PACK32` with `HDR10_ST2084_EXT`) and linear scRGB swapchains (`R16G16B16A16_SFLOAT` with `EXTENDED_SRGB_LINEAR_EXT`) get frame generation in linear light, with no setting to choose it. Other HDR colour spaces (HLG, Dolby Vision, extended sRGB nonlinear) pass through without frame generation. Under Wine on native Wayland, the same two HDR pairs arrive as `PASS_THROUGH` and get frame generation too.
@@ -196,14 +197,14 @@ These keys live in `${XDG_CONFIG_HOME:-$HOME/.config}/framegen-vulkan/launcher.c
 | `enable_zink` | `0` | Runs OpenGL through Vulkan. |
 | `force_alsa_audio` | `0` | Changes the audio path for compatibility problems. |
 | `disable_hdr_exposure` | Not written | Retired. `0` or `1` is still accepted and ignored. |
-| `live_readings` | `0` | Exports `FGVK_LIVE_READINGS=1` for the Live panel. |
+| `live_readings` | `0` | Legacy default used when the selected profile has no `live_readings` key. |
 | `log_pacing` | `0` | Enables the [Rust pacing trace](spec/diagnostics.md#trace) with `FGVK_PACING_PROFILE=1`. |
-| `log_trace` | `0` | Enables the same trace and exports `FGVK_PACING_PROFILE_TRACE=1` for older renderers. |
+| `log_trace` | `0` | Legacy alias for `log_pacing`. Also exports `FGVK_PACING_PROFILE_TRACE=1` for older renderers. |
 | `log_wayland` | `0` | Enables tracing and requests compositor feedback with `FGVK_PACING_PROFILE_WAYLAND=1`. |
 | `log_gpu_cost` | `0` | Enables tracing and records GPU timestamps for the source copy, first generated image and output copies with `FGVK_PACING_PROFILE_GPU_SPLIT=1`. |
 | `log_present` | Not written | Retired. `0` or `1` is still accepted and ignored. |
 
-A live readings or logging key exports its variable only when the caller has not already set that variable, so a value in the launch options always wins, including `=0`. The Logging section of the `fgvk` settings window writes the four `log_*` keys.
+Explicit launch options take priority over the launcher defaults, including `=0`. **Log analyzer → Logging** controls `log_pacing`, `log_wayland` and `log_gpu_cost`. Changing **Pacing log** clears an enabled `log_trace` in the same edit.
 
 ## Environment-only configuration
 
@@ -254,7 +255,7 @@ Both experiments target 2× IMMEDIATE with private real images, real present lea
 
 The session header records `bench_copy_phase`. Real outputs with an early attempt record the requested advance in `copy_phase_ns` and whether preparation succeeded in `copy_phase_prepared`. Compare displayed intervals and discards using Wayland feedback.
 
-`FGVK_PACING_PROFILE_TRACE=1` enables per-source CPU phases/settings, individual outer present/acquire/wait calls, worker readiness/queue-lock timing, and native Wayland feedback. It implies CPU and Wayland profiling, but not backend GPU timing (add `FGVK_PACING_PROFILE_GPU=1` for source-tagged GPU batches, which changes pacing as described below), retains mapped ELF build and process/profile identity, and preserves the beginning of a private 512 MiB capture in the capture directory before stopping explicitly. It adds per-call file publication and observer overhead without changing saved settings, introducing host GPU waits or querying fences before presentation. The trace does not select a different presentation path; generated copies stay on the deferred worker. Its observers still add CPU and logging cost. See the [detailed frame trace](COLLECT_DIAGNOSTICS.md#detailed-game-frame-trace) for raw capture retention, exact/missing joins, private JSON export and the optional protocol companion.
+`FGVK_PACING_PROFILE_TRACE=1` was used by older builds for the [detailed game frame trace](COLLECT_DIAGNOSTICS.md#detailed-game-frame-trace). The Rust renderer uses `FGVK_PACING_PROFILE=1` for its [pacing trace](spec/diagnostics.md#trace). The legacy variable adds no events.
 
 `FGVK_PACING_PROFILE=1` enables independent process-start CPU pacing/phase summaries and application acquire/present observations without broad presentation diagnostics. The default is a private, bounded timing-only capture under `~/fgvk-logs`, or `${TMPDIR:-/tmp}` if the home directory is unavailable or the log directory cannot be used. `FGVK_PACING_PROFILE_LOG` selects a new absolute file or `stderr` for console-only output. See the [pacing capture guide](COLLECT_DIAGNOSTICS.md#lightweight-minecraft-pacing-capture). `FGVK_PACING_PROFILE_GPU=1` additionally enables backend GPU timestamp collection and implies the CPU capture. To read completed queries the backend waits for every in-flight batch on each source, on the application's present thread, so the game's present can be held for most of a GPU frame and its frame rate drops. Use this switch to measure GPU work. That measurement excludes game rendering, application-device copies and scanout. Profiling changes no saved profile or pacing policy.
 

@@ -35,6 +35,7 @@ use std::{
 
 #[derive(Clone)]
 pub(in crate::layer) struct Profiles {
+    pub(in crate::layer) live_readings: Option<bool>,
     /// None if the device cannot run the built-in model.
     pub(in crate::layer) sleet: Option<crate::backend::Support>,
     pub(in crate::layer) startup: Profile<'static>,
@@ -237,6 +238,7 @@ impl Profiles {
             ..p
         };
         Ok(Self {
+            live_readings: selected.live_readings,
             startup,
             id: fgvk_policy::tuning::name_id(&selected.name),
             gpu_id: 0,

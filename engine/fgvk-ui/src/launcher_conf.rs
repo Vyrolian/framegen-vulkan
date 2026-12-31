@@ -3,8 +3,8 @@
 //! The file is checked with the launcher's own rules: `version=1` is required, boolean keys take
 //! only 0 or 1, a duplicate key or an unknown key makes the whole file invalid, and the retired
 //! `disable_hdr_exposure` and `log_present` keys are accepted and ignored. A file that fails these rules is reported
-//! and never written. A write changes only the switch being set: the file is rewritten atomically,
-//! and comments, other keys and their values survive.
+//! and never written. Pacing log absorbs the old trace switch on edit.
+//! Other keys and comments survive the atomic write.
 
 use std::ffi::OsString;
 use std::fs;
@@ -36,7 +36,7 @@ pub enum Switch {
 }
 
 impl Switch {
-    /// The order the window shows the switches and the launcher writes them.
+    /// File order, including the legacy Live default and trace alias.
     pub const ALL: [Switch; 5] = [
         Switch::Live,
         Switch::Pacing,
@@ -248,10 +248,15 @@ impl LauncherConf {
         let path = self.path.as_ref().map_err(Clone::clone)?;
         let text = match fs::read_to_string(path) {
             Ok(text) => {
-                parse(&text).map_err(|message| {
+                let current = parse(&text).map_err(|message| {
                     format!("{}: {message}. The file was not changed.", path.display())
                 })?;
-                with_switch(&text, switch, value)
+                let updated = with_switch(&text, switch, value);
+                if switch == Switch::Pacing && current.get(Switch::Trace) {
+                    with_switch(&updated, Switch::Trace, false)
+                } else {
+                    updated
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if let Some(parent) = path.parent() {
@@ -358,6 +363,17 @@ mod tests {
         for text in rejected {
             assert!(parse(text).is_err(), "must reject {text:?}");
         }
+    }
+
+    #[test]
+    fn pacing_switch_can_turn_off_a_legacy_trace() {
+        let path = temp_dir("trace-alias").join(FILE_NAME);
+        fs::write(&path, "version=1\nlog_trace=1\nlive_readings=1\n").unwrap();
+        let mut file = LauncherConf::open(Ok(path));
+        file.set(Switch::Pacing, false).unwrap();
+        let saved = file.view().unwrap();
+        assert!(!saved.get(Switch::Trace) && !saved.get(Switch::Pacing));
+        assert!(saved.get(Switch::Live));
     }
 
     #[test]

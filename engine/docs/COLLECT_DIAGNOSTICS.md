@@ -4,7 +4,7 @@ For installations using `fgvk`.
 
 ## 1. Enable logs
 
-Open the Logging section of the `fgvk` settings window and turn on **Pacing log**. The switch is saved in `launcher.conf` and applies the next time a game starts through `fgvk`. The other switches in that section are listed in the [configuration reference](CONFIGURATION-REFERENCE.md#launcher-settings).
+Open **Log analyzer → Logging** of the `fgvk` settings window and turn on **Pacing log**. The switch is saved in `launcher.conf` and applies the next time a game starts through `fgvk`. The other switches in that section are listed in the [configuration reference](CONFIGURATION-REFERENCE.md#launcher-settings).
 
 Use the variables below when the game does not start through `fgvk`.
 
@@ -59,6 +59,8 @@ Review the captured log and remove personal information. Upload it through the [
 
 ## Detailed game frame trace
 
+The following instructions apply to the older C++ renderer. For the Rust renderer, use **Log analyzer → Logging → Pacing log** and the [current trace format](spec/diagnostics.md#trace).
+
 For a supporting local Renderer build, prepend `FGVK_PACING_PROFILE_TRACE=1` to the existing game launch command, preserving its arguments and graphics settings. After the process exits, retain the raw private capture path printed by framegen-vulkan; filtering or tailing a long capture can remove frame identities needed for exact joins.
 
 `FGVK_PACING_PROFILE_TRACE=1` enables a detailed game trace with the CPU and native Wayland observers together. It does not enable backend GPU timing, which drains every in-flight batch per source; add `FGVK_PACING_PROFILE_GPU=1` for `pacing-profile-gpu` records only when the pacing change is acceptable. Each `pacing-profile-source` record retains its own source ordinal, CPU entry/exit, effective settings, cap/readiness/output waits and private phases. `pacing-profile-application` records retain every outer present/acquire call, thread/stream ordinal, successful acquired image, and separate known/unavailable configuration and pre-configuration join durations; managed presents carry the exact source/context identity. `pacing-profile-wait` retains individual wait1/wait2 calls, including sessions shorter than one second. Version-2 output records additionally retain worker enqueue, queue-lock and actual existing readiness-wait timestamps/results. They are published when the producer collects a completion, without waiting for a summary window. No additional GPU wait or pre-present fence query is introduced. Existing full-trace mode also records each actual lower acquire attempt as `pacing-profile-acquire-driver`, including its unmodified timeout/result and a unique outer acquisition ID. The outer acquire records its context lifetime and summed driver-call time; the remainder is framegen-vulkan/observer CPU time, not an inferred GPU wait. Present records include the actual returned Vulkan result and caller queue. Native unscaled FG source/generated copies emit `pacing-profile-copy` submission records with source/image identity, queue/device/command/fence handles, binary wait/signal lists (up to 16 each, with original and retained counts), timeline dependencies and submission-call boundaries. A thrown submission is explicitly unsuccessful and still propagates unchanged. Detailed output records identify their actual lower queue and binary wait. These are submission dependencies, not game simulation timestamps, application rendering submissions or per-image GPU completion.
@@ -111,7 +113,7 @@ python3 engine/scripts/analyze-pacing-profile.py /tmp/framegen-vulkan-pacing.txt
 
 The report keeps process/context streams separate and rejects malformed or unsupported windows. Add `--skip-seconds 15` to exclude the first 15 seconds of recorded windows when comparing warmed gameplay. Do not silently omit loading when investigating startup hitches. Session, wrap and capture-gap records remain in the capture for evidence review.
 
-Turn on **Live readings** under **Log analyzer → Live readings** in `fgvk` and start the game through `fgvk`. For other launchers, set `FGVK_LIVE_READINGS=1` before starting the game. The window refreshes once a second from a bounded, private snapshot in the shared memory filesystem, with the login runtime directory as a fallback. Saved captures have their own switches under **Logging**.
+In **Game profiles**, select the game and turn on **Live readings**. Start the game through `fgvk` and open **Log analyzer → Live readings**. For other launchers, set `FGVK_LIVE_READINGS=1` before starting the game. The window refreshes once a second from a bounded, private snapshot in the shared memory filesystem, with the login runtime directory as a fallback. Saved captures have their own switches under **Log analyzer → Logging**.
 
 Compare **Session** and **Last 5 s** in the Live panel. A new swapchain or a change in frame generation, including switching Off, resets the readings. The renderer collects the session even when the settings window is closed. An em dash means the measurement is unavailable for that period.
 
@@ -127,7 +129,7 @@ For NVIDIA compute presentation, compare `copy_family` and `present_family` in t
 
 ### Log analyzer
 
-Open **Log analyzer → Saved logs** to read a saved log. Displayed FPS, midpoint error, gaps and latency need **On-screen times**, and GPU copy times need **GPU cost**, both under **Extra logging options**.
+Open **Log analyzer → Saved logs** to read a saved log. Displayed FPS, midpoint error, gaps and latency need **On-screen times**, and GPU copy times need **GPU cost**, both under **Log analyzer → Logging**.
 
 The chart covers the whole log. Drag in it to select a period, or set the start and end in seconds from the first frame. **Zoom in** fills the chart with the selection. FPS show displayed and game frames, the other charts the median and the longest value of each part. Very few extreme parts, such as a loading screen, may lie above the scale. **Copy** puts the table on the clipboard as Markdown.
 

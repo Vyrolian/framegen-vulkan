@@ -46,6 +46,7 @@ The layer stays native, which means that it forwards everything unchanged, if th
 | Frame copy queue (`copy_queue`) | The layer reserves the copy queue when creating the device, and Graphics decides the number of lower images |
 | Buffer copies (`buffer_copy`) | The output worker allocates scratch storage and records the corresponding commands when creating the swapchain |
 | Pacing tuning | Each process uses its initial frame interval and midpoint histories, wake settings, Reflex headroom and manual pacing rules |
+| Live readings | The instance uses the selected profile to enable live capture and request GPU timing support before device creation |
 
 An edit to one of the first four is reported as pending in the log. It does not hold back other changes of the same edit.
 

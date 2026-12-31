@@ -1,25 +1,20 @@
-use super::{hint, App};
+use super::{hint, section, App, Profile};
 use crate::launcher_conf::{Logging, Switch};
 use crate::live::{Reading, Row, View};
 use crate::theme;
 use egui::{Align, Label, Layout, RichText, TextStyle, TextWrapMode, Ui, WidgetText};
 
 /// The Logging section, in launcher order: the switch, its checkbox label and the hint under it.
-const LOGGING: [(Switch, &str, &str); 4] = [
+const LOGGING: [(Switch, &str, &str); 3] = [
     (
         Switch::Pacing,
         "Pacing log",
         "Records presentation timing, source IDs and waits when available.",
     ),
     (
-        Switch::Trace,
-        "Detailed trace",
-        "Also enables the pacing log. The Rust renderer records the same events with either switch.",
-    ),
-    (
         Switch::Wayland,
         "On-screen times",
-        "Compositor presentation feedback.",
+        "Records when the compositor displayed or discarded each frame.",
     ),
     (
         Switch::GpuCost,
@@ -29,16 +24,28 @@ const LOGGING: [(Switch, &str, &str); 4] = [
 ];
 
 impl App {
-    pub(super) fn live_readings(&mut self, ui: &mut Ui) {
-        let palette = theme::current(ui.ctx());
-        let mut enabled = self.launcher.view().unwrap_or_default().get(Switch::Live);
+    pub(super) fn live_switch(&mut self, ui: &mut Ui, profile: &Profile) {
+        section(ui, "Diagnostics");
+        let mut enabled = profile
+            .live_readings
+            .unwrap_or_else(|| self.launcher.view().unwrap_or_default().get(Switch::Live));
         if ui.checkbox(&mut enabled, "Live readings").changed() {
-            let result = self.launcher.set(Switch::Live, enabled);
+            let result = self.config.set_live_readings(&profile.key, enabled);
             self.report(result);
         }
+        hint(
+            ui,
+            "Show this profile in Log analyzer → Live readings. Applies on the next launch.",
+        );
+    }
+
+    pub(super) fn live_readings(&mut self, ui: &mut Ui) {
+        let palette = theme::current(ui.ctx());
         match self.live.view() {
-            View::NoGame if enabled => hint(ui, "Start a game with fgvk to see live readings."),
-            View::NoGame => hint(ui, "Applies when the game starts."),
+            View::NoGame => hint(
+                ui,
+                "Enable Live readings in Game profiles, then start the game.",
+            ),
             View::Readings(rows) => {
                 for row in rows {
                     match row {
@@ -78,24 +85,23 @@ impl App {
                 Logging::default()
             }
         };
-        let mut checkbox = |ui: &mut Ui, (switch, label, text): (Switch, &str, &str)| {
-            let mut on = logging.get(switch);
+        hint(
+            ui,
+            "Applies to all games on their next launch. Logs are saved in ~/fgvk-logs.",
+        );
+        for (switch, label, text) in LOGGING {
+            let mut on =
+                logging.get(switch) || (switch == Switch::Pacing && logging.get(Switch::Trace));
             if ui.checkbox(&mut on, label).changed() {
                 let result = self.launcher.set(switch, on);
                 self.report(result);
             }
             hint(ui, text);
-        };
-        checkbox(ui, LOGGING[0]);
+        }
         hint(
             ui,
-            "Applies when the game starts. Logs are saved in ~/fgvk-logs.",
+            "On-screen times and GPU cost also enable the pacing log.",
         );
-        egui::CollapsingHeader::new("Extra logging options").show(ui, |ui| {
-            for option in &LOGGING[1..] {
-                checkbox(ui, *option);
-            }
-        });
     }
 }
 

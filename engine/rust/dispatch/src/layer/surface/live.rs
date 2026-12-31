@@ -624,9 +624,6 @@ pub(in crate::layer) struct Live {
 
 impl Live {
     pub(super) fn open() -> Option<Self> {
-        if std::env::var_os("FGVK_LIVE_READINGS").is_none_or(|v| v != "1") {
-            return None;
-        }
         let Some(folder) = Folder::open() else {
             log!("framegen-vulkan: Live readings unavailable: no private runtime folder");
             return None;

@@ -296,6 +296,7 @@ impl App {
                 self.lossless(ui, profile);
                 section(ui, "Precision");
                 self.precision(ui, profile);
+                self.live_switch(ui, profile);
             }
             None => {
                 self.clear_profile_drafts();
@@ -678,6 +679,7 @@ mod tests {
                 name: name.to_owned(),
             },
             active_in: Vec::new(),
+            live_readings: None,
             mode: Mode::Fixed(2),
             flow_scale: 0.8,
             base_fps_cap: 0,
@@ -739,7 +741,11 @@ mod tests {
                 (Page::Global, "Global settings", "Manual pacing"),
                 (Page::Logs, "Log analyzer", "Refresh list"),
                 (Page::Logs, "Logging", "Pacing log"),
-                (Page::Logs, "Live readings", "Applies when the game starts."),
+                (
+                    Page::Logs,
+                    "Live readings",
+                    "Enable Live readings in Game profiles, then start the game.",
+                ),
                 (Page::Themes, "Themes", "Color scheme"),
                 (Page::Profiles, "Game profiles", "Frame generation"),
             ] {
@@ -763,6 +769,11 @@ mod tests {
                     labels.iter().any(|(s, _)| s == expected),
                     "{page:?} {labels:?}"
                 );
+                if button == "Logging" {
+                    let has = |label| labels.iter().any(|(s, _)| s == label);
+                    assert!(has("On-screen times") && has("GPU cost"));
+                    assert!(!has("Extra logging options") && !has("Detailed trace"));
+                }
                 for (s, r) in &labels {
                     assert!(r.right() <= width + 1., "{page:?} {s} {r:?}");
                 }

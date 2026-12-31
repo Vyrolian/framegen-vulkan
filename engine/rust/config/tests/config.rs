@@ -110,6 +110,23 @@ fn copy_queue_preserves_legacy_profiles_and_is_independent_of_presentation() {
 }
 
 #[test]
+fn live_readings_follow_the_selected_game_even_with_shared_pacing() {
+    let config = Config::parse(
+        "version=2\n[global]\noutput_route='auto'\n[[profile]]\nname='A'\nlive_readings=true\n[[profile]]\nname='B'\nlive_readings=false\n[[profile]]\nname='C'\n",
+    ).unwrap();
+    for (name, expected) in [("A", Some(true)), ("B", Some(false)), ("C", None)] {
+        let identity = Identity {
+            requested: Some(name.to_string()),
+            ..Identity::default()
+        };
+        assert_eq!(
+            config.select(&identity).unwrap().entry.live_readings,
+            expected
+        );
+    }
+}
+
+#[test]
 fn global_settings_apply_to_every_profile_and_keep_their_own_limits() {
     use fgvk_policy::tuning::{Rule, Tuning};
     let config = Config::parse(

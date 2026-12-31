@@ -52,6 +52,7 @@ fn enabled(key: &str) -> bool {
 
 #[derive(Clone, Default)]
 pub(super) struct Capture {
+    live_enabled: bool,
     sink: Arc<OnceLock<Option<Arc<Sink>>>>,
     live: Arc<OnceLock<Option<Arc<Live>>>>,
     mode: Arc<Mutex<Option<Mode>>>,
@@ -70,7 +71,30 @@ pub(in crate::layer) struct ReflexWake {
     pub returned: u64,
 }
 
+fn live_enabled(profile: Option<bool>, environment: Option<bool>, inherited: bool) -> bool {
+    match environment {
+        Some(false) => false,
+        Some(true) if !inherited => true,
+        _ => profile.or(environment).unwrap_or(false),
+    }
+}
+
 impl Capture {
+    pub(super) fn new(profile: Option<bool>) -> Self {
+        Self {
+            live_enabled: live_enabled(
+                profile,
+                std::env::var_os("FGVK_LIVE_READINGS").map(|v| v == "1"),
+                std::env::var_os("FGVK_LIVE_READINGS_DEFAULT").is_some_and(|v| v == "1"),
+            ),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn gpu_enabled(&self) -> bool {
+        self.live_enabled || Trace::log_gpu()
+    }
+
     fn sink(&self) -> Option<Arc<Sink>> {
         if super::super::LAUNCHER.get().is_none() || !enabled("FGVK_PACING_PROFILE") {
             return None;
@@ -88,6 +112,9 @@ impl Capture {
 
     pub(super) fn live(&self) -> Option<&Arc<Live>> {
         super::super::LAUNCHER.get()?;
+        if !self.live_enabled {
+            return None;
+        }
         self.live
             .get_or_init(|| Live::open().map(Arc::new))
             .as_ref()
@@ -551,10 +578,6 @@ impl Trace {
         self.output_mode_override = forced;
     }
 
-    pub(in crate::layer) fn gpu_enabled() -> bool {
-        Self::log_gpu() || std::env::var_os("FGVK_LIVE_READINGS").is_some_and(|v| v == "1")
-    }
-
     pub(in crate::layer) fn log_gpu() -> bool {
         enabled("FGVK_PACING_PROFILE") && enabled("FGVK_PACING_PROFILE_GPU_SPLIT")
     }
@@ -783,6 +806,17 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_prefers_explicit_environment_then_profile_then_old_launcher_default() {
+        assert!(!live_enabled(None, None, false));
+        assert!(live_enabled(Some(true), None, false));
+        assert!(live_enabled(None, Some(true), true));
+        assert!(!live_enabled(Some(false), Some(true), true));
+        assert!(live_enabled(Some(false), Some(true), false));
+        assert!(!live_enabled(Some(true), Some(false), false));
+        assert!(!live_enabled(Some(true), Some(false), true));
+    }
 
     #[test]
     fn generation_gpu_pairs_both_device_ticks_with_the_source_and_worker_clock() {

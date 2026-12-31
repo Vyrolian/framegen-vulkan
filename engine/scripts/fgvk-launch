@@ -422,7 +422,10 @@ fgvk_configure_logging() {
         export FGVK_REAL_PRESENT_LEAD="${FGVK_REAL_PRESENT_LEAD-0}"
     fi
     if [[ "${fgvk_settings[live_readings]:-0}" == 1 && -z "${FGVK_LIVE_READINGS+x}" ]]; then
+        # Older renderers read the first variable alone. The new one lets
+        # the matching profile override an inherited launcher default.
         export FGVK_LIVE_READINGS=1
+        export FGVK_LIVE_READINGS_DEFAULT=1
     fi
     if [[ "${fgvk_settings[log_pacing]:-0}" == 1 || "${fgvk_settings[log_gpu_cost]:-0}" == 1 ||
             ( "${fgvk_settings[log_trace]:-0}" == 1 && "${FGVK_PACING_PROFILE_TRACE-1}" == 1 ) ||

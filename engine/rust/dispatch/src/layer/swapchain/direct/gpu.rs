@@ -70,9 +70,7 @@ impl Clock {
         copy: Option<u32>,
         host_reset: bool,
     ) -> Option<Self> {
-        if crate::layer::LAUNCHER.get().is_none() || !Trace::gpu_enabled() {
-            return None;
-        }
+        crate::layer::LAUNCHER.get()?;
         // SAFETY: use the downstream instance for its own physical device.
         unsafe {
             let properties: vk::PFN_vkGetPhysicalDeviceProperties = mem::transmute((instance

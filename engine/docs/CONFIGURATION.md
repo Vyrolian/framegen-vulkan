@@ -52,6 +52,7 @@ The sidebar opens **Game profiles**, **Global settings**, **Log analyzer** and *
 | Performance mode | `performance_mode` for the selected profile, shown while Use Lossless Scaling is checked. |
 | Use Lossless Scaling | `optical_flow = false` for the selected profile. Applies to a running game. |
 | FP16 | `allow_fp16` for the selected profile. Off uses FP32. When enabled, the renderer checks whether the game's GPU supports FP16. Speed depends on the model and GPU. Restart the game to apply. |
+| Live readings | Show timing and GPU statistics for this profile in **Log analyzer → Live readings**. Takes effect on the next launch. |
 | Lossless.dll | The selected profile's `dll` path. Browse opens the desktop file picker. Auto-locate searches Steam libraries, including those in `libraryfolders.vdf`. The window saves only a DLL with the Vulkan models. |
 
 Typed values apply when you press Enter or leave the field. Sliders apply when you release them, and buttons apply at once. Live settings change a running game; restart-only settings apply the next time the game starts. See [Applying changes](#applying-changes).
@@ -132,6 +133,7 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 | `flow_scale` | 25–100% motion-estimation resolution; lower saves GPU work at a quality cost. |
 | `performance_mode = true` | Uses the lighter Frame Generation model, which reduces GPU work with potentially more artifacts. |
 | `allow_fp16` (restart) | FP16 for supported Frame Generation models; `false` uses FP32. |
+| `live_readings` (restart) | Enable the live panel for this profile. New profiles start with `false`. |
 | `dll` | Path required by the Lossless backend, only with `optical_flow = false`. |
 | `gpu` (restart) | Optional GPU name, vendor/device ID, or PCI bus ID. Multi-GPU Frame Generation is unsupported. |
 | `swapchain_image_count_compatibility` (restart) | Leaves the game its own swapchain, so there are no generated frames. Only to find out whether a problem comes from the renderer's swapchain. |
@@ -161,7 +163,7 @@ HDR10/PQ swapchains (A2B10G10R10 or A2R10G10B10) and linear scRGB swapchains (R1
 
 | Timing | Common settings |
 | --- | --- |
-| Restart | Enabling `frame_generation_provisioned`; `allow_fp16`; `gpu`; `output_route`; `compatibility`, `copy_queue`, `buffer_copy`, pacing tuning, `swapchain_image_count_compatibility`; launcher compatibility settings |
+| Restart | Enabling `frame_generation_provisioned`; `allow_fp16`, `live_readings`, `gpu`, `output_route`; `compatibility`, `copy_queue`, `buffer_copy`, pacing tuning, `swapchain_image_count_compatibility`; launcher compatibility settings |
 | Live | `target_output_fps`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode`; `optical_flow`; `dll` |
 | May wait for resolution change or restart | Changes needing more Frame Generation capacity |
 
@@ -192,11 +194,11 @@ log_gpu_cost = 0
 - `enable_zink`: runs OpenGL through Vulkan.
 - `force_alsa_audio`: changes the audio path for compatibility problems.
 - `log_pacing` enables the [Rust pacing trace](spec/diagnostics.md#trace) with `FGVK_PACING_PROFILE=1`.
-- `log_trace` enables the same trace and keeps `FGVK_PACING_PROFILE_TRACE=1` for older renderers.
+- `log_trace` is a legacy alias for **Pacing log**. Changing **Pacing log** clears the old alias.
 - `log_wayland` enables the trace with compositor presentation feedback through `FGVK_PACING_PROFILE_WAYLAND=1`.
 - `log_gpu_cost` enables the trace with GPU timestamps for the source copy, first generated image and output copies through `FGVK_PACING_PROFILE_GPU_SPLIT=1`.
 
-Enable **Live readings** under **Log analyzer → Live readings** before starting a game. **Session** and **Last 5 s** compare game and displayed FPS, frame timing, real-frame latency, GPU copy time, lost frames and direct scanout. The panel retains the game's requested mode and the real and generated output modes. Timing rows show the median, p95 and p99. Hover over a row for its definition.
+Select a profile in **Game profiles** and enable **Live readings** before starting the game. Open **Log analyzer → Live readings** to see the results. Profiles without a saved choice keep the old `live_readings` setting from `launcher.conf`. **Session** and **Last 5 s** compare game and displayed FPS, frame timing, real-frame latency, GPU copy time, lost frames and direct scanout. The panel retains the game's requested mode and the real and generated output modes. Timing rows show the median, p95 and p99. Hover over a row for its definition.
 
 On native Wayland, a real frame's latency starts at its Reflex simulation marker when available or its Vulkan present call otherwise. A dash means no valid samples. GPU copy timings use supported output queues and do not require a saved log. A new swapchain or a change in frame-generation mode starts fresh readings. See [Collect diagnostics](COLLECT_DIAGNOSTICS.md#lightweight-minecraft-pacing-capture) for the measurement details.
 
