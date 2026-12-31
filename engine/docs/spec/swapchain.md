@@ -21,7 +21,7 @@ A swapchain that does not meet all of these stays *native*: the layer creates it
 | Colour | See [colour](#colour) |
 | Images | 2 to 8 requested, one layer, exclusive sharing |
 | Alpha | Explicit pre-multiplied and post-multiplied alpha stay native because generated images carry opaque alpha |
-| Usage | At least one of colour attachment, transfer destination and storage. Transfer source, sampled and input attachment are allowed too, anything else is not |
+| Usage | At least one of colour attachment, transfer destination and storage. Transfer source, sampled and input attachment are allowed too. Attachment feedback loops are accepted only with colour attachment and either sampled or input attachment usage. Other usages stay native. |
 | Flags | Present ID 2 (0x40), present wait 2 (0x80), present timing (0x200), mutable format (0x4) with a list of view formats that is not empty |
 | Creation chain | The latency node of `VK_NV_low_latency2`, one list of view formats (`VkImageFormatListCreateInfo`) and one list of present modes that contains the swapchain's mode |
 | Transfer usage | The surface and the format support the usages that the layer adds. If transfer destination has to be added, the mode is FIFO, FIFO_RELAXED, IMMEDIATE or MAILBOX |

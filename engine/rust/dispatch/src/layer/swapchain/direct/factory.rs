@@ -56,7 +56,14 @@ fn drawable(usage: vk::ImageUsageFlags) -> bool {
     use vk::ImageUsageFlags as Usage;
     let fill = Usage::COLOR_ATTACHMENT | Usage::TRANSFER_DST | Usage::STORAGE;
     let read = Usage::TRANSFER_SRC | Usage::SAMPLED | Usage::INPUT_ATTACHMENT;
-    usage.intersects(fill) && (fill | read).contains(usage)
+    // Zink can sample the colour attachment while drawing. The game's
+    // images retain its usage flags, including the feedback loop.
+    let feedback = Usage::ATTACHMENT_FEEDBACK_LOOP_EXT;
+    usage.intersects(fill)
+        && (fill | read | feedback).contains(usage)
+        && (!usage.contains(feedback)
+            || (usage.contains(Usage::COLOR_ATTACHMENT)
+                && usage.intersects(Usage::SAMPLED | Usage::INPUT_ATTACHMENT)))
 }
 
 #[cfg(test)]
@@ -72,6 +79,25 @@ fn a_game_may_read_the_images_it_draws() {
     assert!(!drawable(
         Usage::COLOR_ATTACHMENT | Usage::DEPTH_STENCIL_ATTACHMENT
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn zink_colour_feedback_keeps_the_other_usage_checks() {
+    use vk::ImageUsageFlags as Usage;
+    let feedback = Usage::ATTACHMENT_FEEDBACK_LOOP_EXT;
+    let colour = feedback | Usage::COLOR_ATTACHMENT;
+    let zink = colour
+        | Usage::TRANSFER_SRC
+        | Usage::TRANSFER_DST
+        | Usage::SAMPLED
+        | Usage::INPUT_ATTACHMENT;
+    assert!(drawable(zink));
+    assert!(drawable(colour | Usage::SAMPLED));
+    assert!(drawable(colour | Usage::INPUT_ATTACHMENT));
+    assert!(!drawable(colour | Usage::TRANSFER_SRC));
+    assert!(!drawable(feedback | Usage::STORAGE | Usage::SAMPLED));
+    assert!(!drawable(zink | Usage::TRANSIENT_ATTACHMENT));
 }
 
 /// # Safety
