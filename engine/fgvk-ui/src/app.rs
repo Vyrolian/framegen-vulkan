@@ -731,6 +731,15 @@ mod tests {
             assert_eq!(words.contains("Integrated GPU"), warning);
             assert_eq!(words.contains("Discrete GPU"), warning);
             assert_eq!(words.contains("Auto (game GPU)"), !warning);
+            assert_eq!(
+                words.contains("This profile runs only on the selected GPU."),
+                warning
+            );
+            assert_eq!(words.contains("The game chooses its own GPU."), warning);
+            assert_eq!(
+                words.contains("settings for the GPU chosen by the game"),
+                !warning
+            );
         }
     }
 
@@ -783,6 +792,7 @@ mod tests {
                 themes,
             );
             app.remembered = Some("B".into());
+            app.queues.editing = Some("First GPU".into());
             let draw = |app: &mut App, events| {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -816,7 +826,7 @@ mod tests {
             let mut labels = draw(&mut app, vec![]);
             for (page, button, expected) in [
                 (Page::Global, "Global settings", "Manual pacing"),
-                (Page::Global, "Shared defaults", "Test GPU"),
+                (Page::Global, "First GPU", "Test GPU"),
                 (Page::Global, "Test GPU", "Test GPU"),
                 (Page::Global, "Target FPS · simulation", "Reflex headroom"),
                 (Page::Global, "FGVK driver cap", "8%"),
@@ -852,6 +862,12 @@ mod tests {
                 labels = draw(&mut app, vec![]);
                 assert_eq!(app.page, page);
                 assert_eq!(app.selected, 1);
+                assert!(!labels
+                    .iter()
+                    .any(|(s, _)| s.to_lowercase().contains("shared defaults")));
+                if button == "Test GPU" {
+                    assert_eq!(app.queues.editing.as_deref(), Some("Test GPU"));
+                }
                 if button == "8%" {
                     assert!(!egui::Popup::is_any_open(&ctx));
                 }

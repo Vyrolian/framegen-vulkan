@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 fn picker(
     ui: &mut Ui,
     current: Option<&str>,
-    default: &str,
+    auto: Option<&str>,
     settings: &Settings,
     cards: &[Card],
     mismatches: &[crate::live::Mismatch],
@@ -21,15 +21,17 @@ fn picker(
     let mut selected = current.map(str::to_owned);
     ui.horizontal_wrapped(|ui| {
         ui.label("GPU");
-        let label = current.unwrap_or(default);
+        let label = current.or(auto).unwrap_or("Select a GPU");
         theme::dropdown("gpu")
             .width(ui.available_width().min(330.))
             .selected_text(label.to_owned())
             .truncate()
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
-                if ui.selectable_value(&mut selected, None, default).clicked() {
-                    ui.close();
+                if let Some(label) = auto {
+                    if ui.selectable_value(&mut selected, None, label).clicked() {
+                        ui.close();
+                    }
                 }
                 // Include disconnected GPUs and old profile restrictions.
                 let names: BTreeSet<_> = cards
@@ -85,11 +87,22 @@ impl App {
         let selected = picker(
             ui,
             profile.gpu.as_deref(),
-            "Auto (game GPU)",
+            Some("Auto (game GPU)"),
             settings,
             cards.unwrap_or_default(),
             &self.live.mismatches,
         );
+        if selected.is_some() {
+            hint(
+                ui,
+                "This profile runs only on the selected GPU. The game chooses its own GPU.",
+            );
+        } else {
+            hint(
+                ui,
+                "This profile uses the settings for the GPU chosen by the game.",
+            );
+        }
         let profile_id = name_id(&profile.key.name);
         if let Some(warning) = self
             .live
@@ -112,10 +125,6 @@ impl App {
                     "This launcher can’t see the selected GPU. Check the game’s Vulkan drivers.",
                 );
             }
-            hint(
-                ui,
-                "Frame generation only runs on this GPU. The game chooses its GPU at launch.",
-            );
         } else if let Some(card) = self
             .live
             .routes
@@ -123,8 +132,6 @@ impl App {
             .and_then(|v| cards?.iter().find(|c| c.matches(v.gpu)))
         {
             hint(ui, &format!("Running on {}", card.name));
-        } else {
-            hint(ui, "Uses the global settings for the GPU the game runs on.");
         }
         if selected != profile.gpu {
             let result = self.config.set_gpu(&profile.key, selected.as_deref());
@@ -137,62 +144,45 @@ impl App {
         ui: &mut Ui,
         settings: &Settings,
         live: Option<Active>,
-    ) -> Option<Card> {
-        let current = self.queues.editing.clone();
+    ) -> Option<(String, Option<Card>)> {
+        let current = self.queues.editing.take();
         let report = self.queues.poll(ui.ctx());
         let cards = report.unwrap_or_default();
-        let selected = picker(
-            ui,
-            current.as_deref(),
-            "Shared defaults",
-            settings,
-            cards,
-            &self.live.mismatches,
-        );
-        let card = if let Some(name) = &selected {
-            cards.iter().find(|c| c.name == *name)
-        } else {
-            let eligible = |c: &&Card| !settings.gpus.contains_key(&c.name);
+        // Pick once. A later live report must never redirect an edit.
+        let initial = current.as_deref().or_else(|| {
+            let cards = report?;
             cards
                 .iter()
-                .filter(eligible)
                 .find(|c| live.is_some_and(|r| c.matches(r.gpu)))
-                .or_else(|| cards.iter().find(eligible))
-        }
-        .cloned();
+                .or_else(|| cards.first())
+                .map(|c| c.name.as_str())
+                .or_else(|| settings.gpus.keys().next().map(String::as_str))
+                .or_else(|| settings.profiles.iter().find_map(|p| p.gpu.as_deref()))
+        });
+        let selected = picker(ui, initial, None, settings, cards, &self.live.mismatches);
+        let card = cards
+            .iter()
+            .find(|c| Some(&c.name) == selected.as_ref())
+            .cloned();
         if report.is_none() {
             hint(ui, "Checking GPU queues…");
-        } else if card.is_none() && (selected.is_some() || cards.is_empty()) {
+        } else if card.is_none() {
             ui.horizontal_wrapped(|ui| {
-                hint(ui, "GPU unavailable for preview.");
+                if selected.is_none() {
+                    hint(
+                        ui,
+                        "Select a GPU or enter its Vulkan name to edit settings.",
+                    );
+                } else {
+                    hint(ui, "GPU unavailable for preview.");
+                }
                 if ui.small_button("Retry").clicked() {
                     self.queues.refresh(ui.ctx());
                 }
             });
         }
-        if let Some(name) = &selected {
-            if settings.gpus.contains_key(name) {
-                if ui
-                    .small_button("Restore shared defaults")
-                    .on_hover_text("Discard this GPU’s custom output, copy and pacing settings.")
-                    .clicked()
-                {
-                    let result = self.config.use_shared(name);
-                    self.report(result);
-                }
-            } else {
-                hint(
-                    ui,
-                    "Using shared defaults. Your first edit saves a separate set for this GPU.",
-                );
-            }
-        } else {
-            hint(ui, "Applies to GPUs without custom settings.");
-            if let Some(card) = &card {
-                hint(ui, &format!("Auto preview · {}", card.name));
-            }
-        }
-        self.queues.editing = selected;
-        card
+        let name = selected?;
+        self.queues.editing = Some(name.clone());
+        Some((name, card))
     }
 }

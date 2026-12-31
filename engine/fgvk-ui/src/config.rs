@@ -496,38 +496,23 @@ impl Config {
         })
     }
 
-    pub fn use_shared(&mut self, gpu: &str) -> Result<(), String> {
-        self.edit(|doc| {
-            let table = gpu_mut(doc, gpu)?;
-            for key in crate::advanced::keys() {
-                table.remove(key);
-            }
-            Ok(())
-        })
-    }
-
     fn edit_global(
         &mut self,
-        gpu: Option<&str>,
+        gpu: &str,
         update: impl FnOnce(&mut dyn TableLike),
     ) -> Result<(), String> {
         self.edit(|doc| {
-            let table = if let Some(name) = gpu {
-                let fresh = !crate::advanced::gpus(doc).any(|(key, _)| key == name);
-                let initial = fresh
-                    .then(|| crate::advanced::source(doc).map(advanced_values))
-                    .flatten();
-                let table = gpu_mut(doc, name)?;
-                for (key, value) in initial.into_iter().flatten() {
-                    set_value(table, key, value);
-                }
-                table
-            } else {
-                global_mut(doc).ok_or("Invalid global settings")?
-            };
+            let fresh = !crate::advanced::gpus(doc).any(|(key, _)| key == gpu);
+            let initial = fresh
+                .then(|| crate::advanced::source(doc).map(advanced_values))
+                .flatten();
+            let table = gpu_mut(doc, gpu)?;
+            for (key, value) in initial.into_iter().flatten() {
+                set_value(table, key, value);
+            }
             update(table);
-            // Returning the last explicit buffer preference to Auto must
-            // not re-activate a legacy profile's queue or pacing settings.
+            // Returning the last buffer preference to Auto still keeps this
+            // GPU independent of the legacy defaults.
             if !crate::advanced::keys().any(|key| table.contains_key(key)) {
                 set_value(table, "output_route", Value::from("auto"));
             }
@@ -535,25 +520,25 @@ impl Config {
         })
     }
 
-    pub fn set_output(&mut self, gpu: Option<&str>, value: Output) -> Result<(), String> {
+    pub fn set_output(&mut self, gpu: &str, value: Output) -> Result<(), String> {
         self.edit_global(gpu, |table| {
             set_value(table, "output_route", Value::from(value.setting()));
         })
     }
 
-    pub fn set_compatibility(&mut self, gpu: Option<&str>, value: bool) -> Result<(), String> {
+    pub fn set_compatibility(&mut self, gpu: &str, value: bool) -> Result<(), String> {
         self.edit_global(gpu, |table| {
             set_value(table, "compatibility", Value::from(value));
         })
     }
 
-    pub fn set_copy_queue(&mut self, gpu: Option<&str>, queue: CopyQueue) -> Result<(), String> {
+    pub fn set_copy_queue(&mut self, gpu: &str, queue: CopyQueue) -> Result<(), String> {
         self.edit_global(gpu, |table| {
             set_value(table, "copy_queue", Value::from(queue.setting()));
         })
     }
 
-    pub fn set_buffer_copy(&mut self, gpu: Option<&str>, mode: Option<bool>) -> Result<(), String> {
+    pub fn set_buffer_copy(&mut self, gpu: &str, mode: Option<bool>) -> Result<(), String> {
         self.edit_global(gpu, |table| {
             if let Some(value) = mode {
                 set_value(table, "buffer_copy", Value::from(value));
@@ -563,11 +548,7 @@ impl Config {
         })
     }
 
-    pub fn set_tuning(
-        &mut self,
-        gpu: Option<&str>,
-        tuning: crate::tuning::Tuning,
-    ) -> Result<(), String> {
+    pub fn set_tuning(&mut self, gpu: &str, tuning: crate::tuning::Tuning) -> Result<(), String> {
         self.edit_global(gpu, |table| {
             for &rule in crate::tuning::Rule::ALL {
                 let (key, _, _, default) = rule.spec();
@@ -1549,13 +1530,13 @@ mod tests {
     }
 
     #[test]
-    fn gpu_edits_branch_from_shared_defaults_and_keep_profile_filters_independent() {
+    fn gpu_edits_keep_other_devices_and_profile_filters_independent() {
         let path = temp_dir("gpu-settings").join(FILE_NAME);
         fs::write(&path, "version=2\n[[profile]]\nname='Alpha'\ngpu='Card A' # keep\ncopy_queue='compute'\nbuffer_copy=true\ncadence_history=3\n[gpu_settings.'Card A']\nfuture=1\n").unwrap();
         let mut config = Config::open(Ok(path.clone()));
-        let a = Some("Card A");
-        let b = Some("GPU 2.0 [vendor]");
-        assert_eq!(ready(&config).profiles[0].gpu.as_deref(), a);
+        let a = "Card A";
+        let b = "GPU 2.0 [vendor]";
+        assert_eq!(ready(&config).profiles[0].gpu.as_deref(), Some(a));
         config.set_output(a, Output::Compute).unwrap();
         config.set_buffer_copy(a, None).unwrap();
         config.set_copy_queue(b, CopyQueue::Transfer).unwrap();
@@ -1563,12 +1544,12 @@ mod tests {
         config
             .set_tuning(b, crate::tuning::Tuning::DEFAULT)
             .unwrap();
-        config.set_copy_queue(None, CopyQueue::Graphics).unwrap();
+        assert!(config.set_copy_queue("", CopyQueue::Graphics).is_err());
         let beta = config.add_profile("Beta", None).unwrap();
         assert_eq!(ready(&config).profiles[1].gpu, None);
-        config.set_gpu(&beta, b).unwrap();
+        config.set_gpu(&beta, Some(b)).unwrap();
         let settings = ready(&Config::open(Ok(path.clone())));
-        assert_eq!(settings.advanced.copy_queue, CopyQueue::Graphics);
+        assert_eq!(settings.advanced.copy_queue, CopyQueue::Compute);
         let first = settings.gpus["Card A"];
         assert_eq!(first.output, Output::Compute);
         assert_eq!(first.copy_queue, CopyQueue::Compute);
@@ -1580,11 +1561,10 @@ mod tests {
         assert_eq!(second.tuning, crate::tuning::Tuning::DEFAULT);
         assert_eq!(second.buffer_copy, Some(true));
         config.set_gpu(&key(0, "Alpha"), None).unwrap();
-        config.use_shared("Card A").unwrap();
         let settings = ready(&config);
         assert_eq!(settings.profiles[0].gpu, None);
-        assert_eq!(settings.profiles[1].gpu.as_deref(), b);
-        assert!(!settings.gpus.contains_key("Card A"));
+        assert_eq!(settings.profiles[1].gpu.as_deref(), Some(b));
+        assert_eq!(settings.gpus[a], first);
         assert_eq!(settings.gpus["GPU 2.0 [vendor]"], second);
         let text = fs::read_to_string(path).unwrap();
         assert!(text.contains("future=1") && text.contains("# keep"));
@@ -1595,12 +1575,13 @@ mod tests {
         let path = temp_dir("global-auto").join(FILE_NAME);
         std::fs::write(&path, "version=2\n").unwrap();
         let mut config = Config::open(Ok(path.clone()));
-        config.set_buffer_copy(None, Some(false)).unwrap();
-        assert_eq!(ready(&config).advanced.buffer_copy, Some(false));
+        config.set_buffer_copy("GPU", Some(false)).unwrap();
+        assert_eq!(ready(&config).gpus["GPU"].buffer_copy, Some(false));
         assert!(ready(&config).profiles.is_empty());
         std::fs::write(&path, "version=2\n[global]\nbuffer_copy=true\n[[profile]]\nname='A'\ncopy_queue='graphics'\nbuffer_copy=false\n").unwrap();
-        config.set_buffer_copy(None, None).unwrap();
-        assert_eq!(ready(&config).advanced, Advanced::default());
+        config.set_buffer_copy("GPU", None).unwrap();
+        assert_eq!(ready(&config).gpus["GPU"], Advanced::default());
+        assert_eq!(ready(&config).advanced.buffer_copy, Some(true));
         assert!(std::fs::read_to_string(path)
             .unwrap()
             .contains("copy_queue='graphics'"));
@@ -1616,12 +1597,13 @@ mod tests {
         config.set_default_profile(&key(1, "Beta"), true).unwrap();
         assert_eq!(ready(&config).advanced.output, Output::Auto);
         for route in [Output::Dmabuf, Output::Graphics, Output::Auto] {
-            config.set_output(None, route).unwrap();
+            config.set_output("GPU", route).unwrap();
             let settings = ready(&Config::open(Ok(path.clone())));
-            assert_eq!(settings.advanced.output, route);
+            assert_eq!(settings.gpus["GPU"].output, route);
+            assert_eq!(settings.advanced.output, Output::Auto);
         }
         let saved = fs::read_to_string(&path).unwrap();
-        assert_eq!(saved.matches("output_route").count(), 2, "{saved}");
+        assert_eq!(saved.matches("output_route").count(), 3, "{saved}");
         assert!(saved.contains("output_route = 'graphics' # old override"));
     }
 
@@ -1664,20 +1646,20 @@ mod tests {
                 .rules
                 .set(rule, if default == min { max } else { min });
         }
-        config.set_compatibility(None, true).unwrap();
-        config.set_tuning(None, custom).unwrap();
-        config.set_output(None, Output::Compute).unwrap();
-        config.set_copy_queue(None, CopyQueue::Encode).unwrap();
+        config.set_compatibility("GPU", true).unwrap();
+        config.set_tuning("GPU", custom).unwrap();
+        config.set_output("GPU", Output::Compute).unwrap();
+        config.set_copy_queue("GPU", CopyQueue::Encode).unwrap();
         for mode in [Some(false), None, Some(true)] {
-            config.set_buffer_copy(None, mode).unwrap();
+            config.set_buffer_copy("GPU", mode).unwrap();
             let saved = ready(&Config::open(Ok(path.clone())));
-            assert_eq!(saved.advanced.buffer_copy, mode);
-            assert_eq!(saved.advanced.tuning, custom);
+            assert_eq!(saved.gpus["GPU"].buffer_copy, mode);
+            assert_eq!(saved.gpus["GPU"].tuning, custom);
             assert_eq!(saved.profiles.len(), 2);
         }
-        config.set_tuning(None, Tuning::DEFAULT).unwrap();
+        config.set_tuning("GPU", Tuning::DEFAULT).unwrap();
         let settings = ready(&config);
-        let p = &settings.advanced;
+        let p = &settings.gpus["GPU"];
         assert_eq!(p.tuning, Tuning::DEFAULT);
         assert!(p.compatibility);
         assert_eq!(p.output, Output::Compute);
@@ -1695,10 +1677,10 @@ mod tests {
         assert!(!ready(&config).advanced.compatibility);
         for on in [true, false] {
             config
-                .set_compatibility(None, on)
+                .set_compatibility("GPU", on)
                 .expect("save compatibility");
             let settings = ready(&Config::open(Ok(path.clone())));
-            assert_eq!(settings.advanced.compatibility, on);
+            assert_eq!(settings.gpus["GPU"].compatibility, on);
             assert_eq!(settings.advanced.output, Output::Auto);
         }
     }
@@ -1720,11 +1702,12 @@ mod tests {
             CopyQueue::Graphics,
             CopyQueue::Auto,
         ] {
-            config.set_copy_queue(None, choice).unwrap();
+            config.set_copy_queue("GPU", choice).unwrap();
             let settings = ready(&Config::open(Ok(path.clone())));
-            assert_eq!(settings.advanced.copy_queue, choice);
-            assert!(settings.advanced.compatibility);
-            assert_eq!(settings.advanced.output, Output::Auto);
+            assert_eq!(settings.gpus["GPU"].copy_queue, choice);
+            assert!(settings.gpus["GPU"].compatibility);
+            assert_eq!(settings.gpus["GPU"].output, Output::Auto);
+            assert_eq!(settings.advanced.copy_queue, CopyQueue::Transfer);
         }
     }
 

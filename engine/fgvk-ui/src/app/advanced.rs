@@ -1,8 +1,8 @@
-//! Shared output and pacing settings applied at the next launch.
+//! Per-GPU output and pacing settings applied at the next launch.
 mod rules;
 use super::{hint, section, App};
 use crate::{
-    config::{Advanced, CopyQueue, Output, Settings},
+    config::{CopyQueue, Output, Settings},
     queues::{Active, Card},
     theme,
     tuning::{name_id, Tuning},
@@ -98,17 +98,13 @@ impl App {
                 .iter()
                 .any(|p| v.profile == name_id(&p.key.name))
         });
-        let card = self.global_gpu(ui, settings, live);
+        let Some((name, card)) = self.global_gpu(ui, settings, live) else {
+            return;
+        };
+        let gpu = name.as_str();
         let card = card.as_ref();
-        let selection = self.queues.editing.clone();
-        let gpu = selection.as_deref();
-        let shared = gpu
-            .and_then(|name| settings.gpus.get(name))
-            .unwrap_or(&settings.advanced);
-        let live = live.filter(|r| match gpu {
-            Some(name) => name_id(name) == r.gpu,
-            None => card.is_some_and(|c| c.matches(r.gpu)),
-        });
+        let options = settings.gpus.get(gpu).unwrap_or(&settings.advanced);
+        let live = live.filter(|r| name_id(gpu) == r.gpu);
         section(ui, "Frame output");
         if let Some(r) = live {
             hint(
@@ -122,9 +118,9 @@ impl App {
             );
         }
 
-        let mut copies = shared.compatibility;
+        let mut copies = options.compatibility;
         generated_options(ui, &mut copies);
-        if copies != shared.compatibility {
+        if copies != options.compatibility {
             let result = self.config.set_compatibility(gpu, copies);
             self.report(result);
         }
@@ -139,7 +135,7 @@ impl App {
         let auto_output = active(1)
             .map(|r| r.output)
             .or_else(|| card.map(Card::auto_output));
-        let mut output = shared.output;
+        let mut output = options.output;
         heading(
             ui,
             "Output",
@@ -147,7 +143,7 @@ impl App {
             active(1).is_some(),
         );
         output_options(ui, &mut output);
-        if output != shared.output {
+        if output != options.output {
             let result = self.config.set_output(gpu, output);
             self.report(result);
         }
@@ -179,7 +175,7 @@ impl App {
         });
         let encode =
             card.is_some_and(|c| c.encode) || live.is_some_and(|r| r.copies == CopyQueue::Encode);
-        let mut queue = shared.copy_queue;
+        let mut queue = options.copy_queue;
         heading(
             ui,
             "Frame copy queue",
@@ -188,7 +184,7 @@ impl App {
         );
         let independent = !matches!(route, Some(Output::Graphics | Output::Dmabuf));
         ui.add_enabled_ui(independent, |ui| copy_options(ui, &mut queue, encode));
-        if queue != shared.copy_queue {
+        if queue != options.copy_queue {
             let result = self.config.set_copy_queue(gpu, queue);
             self.report(result);
         }
@@ -214,24 +210,27 @@ impl App {
                 "No dedicated transfer queue detected. Compute is the fallback.",
             );
         }
-        self.buffer_options(ui, shared, card, route, queue, active(4));
-        let mut tuning = shared.tuning;
+        let mode = Self::buffer_options(ui, options.buffer_copy, card, route, queue, active(4));
+        if mode != options.buffer_copy {
+            let result = self.config.set_buffer_copy(gpu, mode);
+            self.report(result);
+        }
+        let mut tuning = options.tuning;
         manual_pacing(ui, &mut tuning);
-        if tuning != shared.tuning {
+        if tuning != options.tuning {
             let result = self.config.set_tuning(gpu, tuning);
             self.report(result);
         }
     }
 
     fn buffer_options(
-        &mut self,
         ui: &mut Ui,
-        shared: &Advanced,
+        mut mode: Option<bool>,
         card: Option<&Card>,
         route: Option<Output>,
         queue: CopyQueue,
         live: Option<Active>,
-    ) {
+    ) -> Option<bool> {
         let live = live.filter(|r| {
             Some(r.output) == route
                 && (r.copies == queue || (queue == CopyQueue::Auto && r.automatic & 2 != 0))
@@ -245,7 +244,6 @@ impl App {
             Some(c.buffer_auto(output, c.copies(output, queue)))
         });
         heading(ui, "Buffer copies", auto.map(enabled), live.is_some());
-        let mut mode = shared.buffer_copy;
         ui.add_enabled_ui(route != Some(Output::Graphics), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut mode, None, "Auto");
@@ -253,12 +251,6 @@ impl App {
                 ui.selectable_value(&mut mode, Some(false), "Off");
             });
         });
-        if mode != shared.buffer_copy {
-            let result = self
-                .config
-                .set_buffer_copy(self.queues.editing.as_deref(), mode);
-            self.report(result);
-        }
         hint(
             ui,
             if route == Some(Output::Graphics) {
@@ -267,6 +259,7 @@ impl App {
                 "On uses a temporary GPU buffer for worker copies. Off copies between images."
             },
         );
+        mode
     }
 }
 
@@ -290,7 +283,7 @@ fn manual_pacing(ui: &mut Ui, t: &mut Tuning) {
             *t != Tuning::DEFAULT,
             egui::Button::new("Reset pacing to defaults"),
         )
-        .on_hover_text("Restore fixed, Target FPS and manual pacing for all profiles. Queue and copy settings stay the same.")
+        .on_hover_text("Reset pacing for this GPU. Queue and copy settings stay the same.")
         .clicked()
     {
         *t = Tuning::DEFAULT;

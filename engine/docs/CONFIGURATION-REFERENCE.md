@@ -103,7 +103,7 @@ output_route = "compute"
 copy_queue = "encode"
 ```
 
-Output, frame copies and manual pacing apply to every profile on a GPU. Save shared defaults under `[global]` and an independent set under `[gpu_settings."Exact Vulkan device name"]`. The first edit for a GPU in the settings window copies the shared values. Once a GPU table has any recognized renderer setting, its omitted settings use factory defaults. GPUs with identical names share a set.
+Output, frame copies and manual pacing apply to every profile on a GPU. The settings window saves each GPU’s choices under `[gpu_settings."Exact Vulkan device name"]`. For GPUs without their own settings, `[global]` supplies the initial values. The first edit copies those values to the selected GPU’s table. Once a GPU table has any recognized renderer setting, its omitted settings use factory defaults. GPUs with identical names share a set.
 
 If an older file has no global settings for these controls, the default profile supplies the initial values for all games. If the default is missing, the first profile supplies them. The settings window saves that choice under `[global]` on the next edit to `conf.toml` and keeps the old entries for reference. Once any of these keys is global, missing keys use their factory defaults.
 
@@ -122,7 +122,7 @@ If an older file has no global settings for these controls, the default profile 
 
 ## Manual pacing
 
-Use **Global settings → Manual pacing** to tune shared defaults or the selected GPU. These keys belong in the same table as the output settings. All keys below are integers. The window shows times, percentages and fractions in their usual units. An absent, invalid or out-of-range value uses the factory setting for that key. The changes take effect at the next launch. A single Reset restores one value. **Reset pacing to defaults** also restores the frame and wake histories, wake switches and driver headroom, leaving rendering and queue choices alone. Target FPS has separate groups for simulation, rate selection, source timing and output timing. A manual divisor disables confirmation. Cap tolerance remains available for source timing.
+Use **Global settings → Manual pacing** to tune the selected GPU. These keys belong in the same table as the output settings. All keys below are integers. The window shows times, percentages and fractions in their usual units. An absent, invalid or out-of-range value uses the factory setting for that key. The changes take effect at the next launch. A single Reset restores one value. **Reset pacing to defaults** also restores the frame and wake histories, wake switches and driver headroom, leaving rendering and queue choices alone. Target FPS has separate groups for simulation, rate selection, source timing and output timing. A manual divisor disables confirmation. Cap tolerance remains available for source timing.
 
 These settings affect timing decisions only. Image ownership, synchronization waits, application timeouts, pause handling, queue capacity and the bounds on delay and correction remain in force. The documented pacing algorithms describe the default values.
 

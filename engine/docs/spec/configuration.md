@@ -19,7 +19,7 @@ The path is `FGVK_CONFIG`, or `framegen-vulkan/conf.toml` under the first of `XD
 
 On the first edit of an older file containing profile-specific choices, the window copies the chosen settings into `[global]` before applying the edit, including a change of default. If only other profiles had choices it records automatic output. Legacy entries remain in place. Restoring Auto for buffer copies cannot reactivate a profile override. An environment-only configuration still uses its own settings.
 
-A table named `[gpu_settings."Exact Vulkan device name"]` with at least one recognized global renderer key supplies the entire set for that device. Missing keys in the table have factory defaults. When editing an unconfigured GPU, the UI first copies the effective shared renderer keys. Restoring shared defaults clears only the recognized keys. Neither operation changes profile settings such as FP16, frame generation mode, GPU restriction or Live readings.
+A table named `[gpu_settings."Exact Vulkan device name"]` with at least one recognized global renderer key supplies the entire set for that device. Missing keys in the table have factory defaults. The global settings editor requires a GPU name for every edit. It initially selects the GPU from the live report when detected, otherwise the first available GPU. On the first edit for a GPU, the UI copies the effective shared renderer keys into its table. Switching GPUs in the editor makes no file changes. The profile’s GPU restriction, FP16, frame generation mode and Live readings stay independent of these settings.
 
 ## Choosing the profile
 

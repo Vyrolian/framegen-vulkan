@@ -45,7 +45,7 @@ The sidebar opens **Game profiles**, **Global settings**, **Log analyzer** and *
 | --- | --- |
 | Profile | Chooses the profile to edit. New carries over the selected profile's FP16 choice and starts with factory settings for everything else and an empty Games list. With no profile selected, New uses FP32. Rename and Delete manage profiles. |
 | Set as default | Makes the selected profile the default for games launched through `fgvk` that have no per-game match. The button is disabled on the default profile, and the default profile cannot be deleted until another profile is set as the default. |
-| GPU | **Auto (game GPU)** follows the device the game chooses. Selecting a name restricts frame generation to that GPU. Restart the game to apply. |
+| GPU | **Auto (game GPU)** uses the settings for the GPU chosen by the game. If you select a GPU, the profile runs only on that GPU. Restart the game to apply. |
 | Games | Lists the `active_in` entries. Type an executable name and press Add, or choose Pick running… to add a program that is running now. The × button removes an entry. |
 | Frame generation | `Off`, a fixed `2x` to `5x` multiplier or `Target FPS`. |
 | Flow scale | `flow_scale` from 25% to 100%, shown while Use Lossless Scaling is checked. Higher values track motion more precisely and cost more GPU time. |
@@ -66,7 +66,7 @@ In **Target FPS**, set the FPS you want on screen. FGVK chooses how many frames 
 
 ### Advanced options
 
-Open **Global settings** and choose **Shared defaults** or a GPU. Each GPU starts with the shared settings. Your first change for a named GPU creates an independent set for all games using that GPU. **Restore shared defaults** clears that GPU’s custom settings. Restart running games to apply changes.
+Open **Global settings** and choose a GPU. Changes to output, copies and pacing apply to all profiles on that GPU. Switching GPUs in this menu only changes which settings you edit. Restart running games to apply changes.
 
 The game chooses its own GPU. If you require a different GPU in **Game profiles**, the game runs with frame generation off. Open the affected profile to see both GPU names. This warning works with Live readings off. Select **Auto (game GPU)** or change the game’s GPU, then restart the game.
 
@@ -106,7 +106,7 @@ Under **Target FPS · simulation**, **Compensate for simulation start delay** sh
 
 **FGVK controls Reflex sleep** defaults to On. With GPU prediction enabled, eligible Target FPS sessions use FGVK’s predicted wake time. Turn it off to leave the sleep to NVIDIA. The panel dims **FGVK driver cap** and **Reflex headroom** when both FGVK sleep control and GPU prediction are enabled, regardless of individual profile limits. Turning off the driver cap also dims headroom. Games that fall back to NVIDIA timing still use the saved driver settings. Headroom raises the driver cap by the selected percentage while the display target stays the same.
 
-**Reset pacing to defaults** restores the manual controls, both four-sample histories, both wake switches, eight frames of wake history and 8% headroom for the selected GPU or shared defaults. It leaves all output and copy choices intact.
+**Reset pacing to defaults** restores the manual controls, both four-sample histories, both wake switches, eight frames of wake history and 8% headroom for the selected GPU. It leaves all output and copy choices intact.
 
 ## Themes
 
@@ -149,7 +149,7 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 
 ## Global renderer settings
 
-Output, frame copies and manual pacing apply to every profile on a GPU. Save shared defaults under `[global]` and an independent set under `[gpu_settings."Exact Vulkan device name"]`. The first edit for a GPU in the settings window copies the shared values. Once a GPU table has any recognized renderer setting, its omitted settings use factory defaults. GPUs with identical names share a set.
+Output, frame copies and manual pacing apply to every profile on a GPU. The settings window saves each GPU’s choices under `[gpu_settings."Exact Vulkan device name"]`. For GPUs without their own settings, `[global]` supplies the initial values. The first edit copies those values to the selected GPU’s table. Once a GPU table has any recognized renderer setting, its omitted settings use factory defaults. GPUs with identical names share a set.
 
 If an older file has no global settings for these controls, the default profile supplies the initial values for all games. If the default is missing, the first profile supplies them. The settings window saves that choice under `[global]` on the next edit to `conf.toml` and keeps the old entries for reference. Once any of these keys is global, missing keys use their factory defaults.
 
