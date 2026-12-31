@@ -6,6 +6,7 @@
 use ash::vk;
 use fgvk_policy::predictor::Slept;
 use std::{
+    cell::Cell,
     fs::{self, DirBuilder, OpenOptions},
     io::{self, BufWriter, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -196,7 +197,54 @@ struct CopyTimes {
     submitted: u64,
 }
 
+#[derive(Clone, Copy)]
+struct Span {
+    step: &'static str,
+    begin: u64,
+    end: u64,
+}
+
+/// Stack-local to one output. Only sample a file capture, never Live alone.
+/// Don't send records while the renderer holds queue or swapchain locks.
+#[derive(Default)]
+pub(in crate::layer) struct Steps {
+    previous: Cell<u64>,
+    slow: [Cell<Option<Span>>; 6],
+}
+
+const SLOW_NS: u64 = 1_000_000;
+
+impl Steps {
+    pub(in crate::layer) fn begin(trace: Option<&Trace>) -> Self {
+        let steps = Self::default();
+        if trace.is_some_and(|t| t.sink.is_some()) {
+            steps.previous.set(now());
+        }
+        steps
+    }
+
+    pub(in crate::layer) fn done(&self, step: &'static str) {
+        if self.previous.get() != 0 {
+            self.at(step, now());
+        }
+    }
+
+    fn at(&self, step: &'static str, end: u64) {
+        let begin = self.previous.get();
+        if begin == 0 {
+            return;
+        }
+        self.previous.set(end);
+        if end.saturating_sub(begin) >= SLOW_NS {
+            if let Some(slot) = self.slow.iter().find(|s| s.get().is_none()) {
+                slot.set(Some(Span { step, begin, end }));
+            }
+        }
+    }
+}
+
 enum Record {
+    Stall(Tag, Span),
     Output(
         Tag,
         [u64; 2],
@@ -262,6 +310,8 @@ fn chain_key(chain: vk::SwapchainKHR) -> u64 {
 impl Record {
     fn write(self, file: &mut impl Write) -> io::Result<()> {
         let tag = match self {
+            Self::Stall(Tag { context, source, ordinal, generated, .. }, Span { step, begin, end }) =>
+                return writeln!(file,"framegen-vulkan: Rust pacing context={context} source={source} ordinal={ordinal} generated={generated} event=output-stall step={step} begin_ns={begin} end_ns={end} duration_ns={}",end-begin),
             Self::Output(t, ..) | Self::Presented(t, ..) | Self::Discarded(t) => t,
             Self::Gpu { context, ordinal, ticks: [begin, end], period } => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} ordinal={ordinal} event=copy-gpu begin_ticks={begin} end_ticks={end} period_ns={period}"),
@@ -647,30 +697,60 @@ impl Trace {
         generated: usize,
         call: impl FnOnce() -> vk::Result,
     ) -> vk::Result {
+        self.present_timed(ordinal, generated, &Steps::default(), call)
+    }
+
+    pub(in crate::layer) fn present_timed(
+        &self,
+        ordinal: u64,
+        generated: usize,
+        steps: &Steps,
+        call: impl FnOnce() -> vk::Result,
+    ) -> vk::Result {
         let tag = self.tag(ordinal, generated);
+        steps.done("metadata");
         let requested = self.observer.as_ref().is_some_and(|observer| {
             crate::contain(false, || {
-                observer
-                    .lock()
-                    .is_ok_and(|mut state| state.request(Some(tag)))
+                observer.lock().is_ok_and(|mut state| {
+                    steps.done("observer_lock");
+                    state.request(Some(tag))
+                })
             })
         });
         let start = now();
+        steps.at("feedback", start);
         let result = call();
+        steps.done("present_return");
         let output_mode = self.output_mode_override.unwrap_or(self.application_mode);
         if let Some(live) = &self.live {
             live.send(Event::Output(tag, output_mode, start));
         }
+        let end = now();
         self.record(Record::Output(
             tag,
             self.arrival,
             self.copy,
             start,
-            now(),
+            end,
             result.as_raw(),
             requested,
             [self.application_mode, output_mode],
         ));
+        let slot = self.copy.scheduled;
+        let late = slot != 0 && start.saturating_sub(slot) >= SLOW_NS;
+        if late || end.saturating_sub(start) >= SLOW_NS {
+            for span in steps.slow.iter().filter_map(Cell::get) {
+                // Exclude the portion of a planned wait before the slot.
+                let begin = if matches!(span.step, "slot_sleep" | "slot_watch") {
+                    span.begin.max(slot)
+                } else {
+                    span.begin
+                };
+                if span.end.saturating_sub(begin) >= SLOW_NS {
+                    self.record(Record::Stall(tag, Span { begin, ..span }));
+                }
+            }
+        }
         result
     }
 }

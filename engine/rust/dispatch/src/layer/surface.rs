@@ -25,7 +25,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-pub(super) use trace::{now as monotonic, ReflexWake, Trace};
+pub(super) use trace::{now as monotonic, ReflexWake, Steps, Trace};
 
 type Observer = Arc<Mutex<trace::Observer>>;
 type Surfaces = HashMap<vk::SurfaceKHR, Origin>;

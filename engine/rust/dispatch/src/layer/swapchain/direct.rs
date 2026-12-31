@@ -198,6 +198,17 @@ impl Request {
         present: vk::PFN_vkQueuePresentKHR,
         direct: Option<(&dmabuf::Output, dmabuf::Show)>,
     ) -> Reply {
+        self.on_private_timed(queue, releases, present, direct, &Default::default())
+    }
+
+    fn on_private_timed(
+        self,
+        queue: &Private,
+        releases: &Pool,
+        present: vk::PFN_vkQueuePresentKHR,
+        direct: Option<(&dmabuf::Output, dmabuf::Show)>,
+        steps: &crate::layer::surface::Steps,
+    ) -> Reply {
         if let Some((output, show)) = direct {
             let frame = dmabuf::Frame {
                 index: self.index,
@@ -217,7 +228,10 @@ impl Request {
         // The owner pins all handles until join. Both allocation errors
         // leave the copy wait and fence untouched for the drain.
         self.deferred(
-            |info| unsafe { queue.present(present, info, releases.swapchain()) },
+            |info| unsafe {
+                steps.done("present_setup");
+                queue.present_timed(present, info, releases.swapchain(), |name| steps.done(name))
+            },
             |error, copied, fence| unsafe { releases.drain_rejected(error, copied, fence) },
         )
     }

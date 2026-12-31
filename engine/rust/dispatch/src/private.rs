@@ -232,11 +232,30 @@ impl Private {
         info: &vk::PresentInfoKHR<'_>,
         swapchain: &Host,
     ) -> Status {
+        // SAFETY: identical requirements, without timing the call.
+        unsafe { self.present_timed(lower, info, swapchain, |_| {}) }
+    }
+
+    /// # Safety
+    /// Same requirements as `present`. Markers must not take locks.
+    pub(crate) unsafe fn present_timed(
+        &self,
+        lower: vk::PFN_vkQueuePresentKHR,
+        info: &vk::PresentInfoKHR<'_>,
+        swapchain: &Host,
+        mut done: impl FnMut(&'static str),
+    ) -> Status {
         let Ok(_guard) = self.lock.lock() else {
             return Status::ERROR_UNKNOWN;
         };
-        // SAFETY: this mutex also serializes submit and idle on this queue.
-        swapchain.with(|| unsafe { lower(self.present, info) })
+        done("present_queue_lock");
+        swapchain.with(|| {
+            done("present_swapchain_lock");
+            // SAFETY: this mutex also serializes submit and idle on this queue.
+            let result = unsafe { lower(self.present, info) };
+            done("driver_present");
+            result
+        })
     }
 
     /// Latest successful signal submission. Completion needs a driver query.

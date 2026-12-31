@@ -13,6 +13,7 @@ use super::{
 use crate::{
     backend::DirectOutput,
     copy,
+    layer::surface::Steps,
     transport::{retry_allocation, with_waits},
 };
 use ash::vk::Handle as _;
@@ -362,9 +363,27 @@ impl First {
 
     /// Take the normal mixed-output locks in the same order as presentation.
     fn locked(&self, owner: &Factory, pool: &Pool, call: impl FnOnce() -> Status) -> Status {
+        self.locked_timed(owner, pool, &Steps::default(), call)
+    }
+
+    fn locked_timed(
+        &self,
+        owner: &Factory,
+        pool: &Pool,
+        steps: &Steps,
+        call: impl FnOnce() -> Status,
+    ) -> Status {
         owner
             .private
-            .schedule(|_| Ok(pool.swapchain().with(call)))
+            .schedule(|_| {
+                steps.done("reserve_queue_lock");
+                Ok(pool.swapchain().with(|| {
+                    steps.done("reserve_swapchain_lock");
+                    let result = call();
+                    steps.done("driver_acquire");
+                    result
+                }))
+            })
             .unwrap_or_else(|error| error)
     }
 
@@ -520,13 +539,20 @@ impl First {
     /// leave is replaced by an image for a later one, and the worker's own
     /// copies never get these images. In FIFO, where every image in the queue
     /// waits for its own refresh, the queue is as long as without them.
-    pub(super) fn fill(&self, owner: &Factory, pool: &Pool, look: &mut Look<'_>) -> Result<()> {
+    pub(super) fn fill(
+        &self,
+        owner: &Factory,
+        pool: &Pool,
+        steps: &Steps,
+        look: &mut Look<'_>,
+    ) -> Result<()> {
         let status = transfers::poll(
-            || self.hold_free(owner, pool).unwrap_or_else(|e| e),
+            || self.hold_free(owner, pool, steps).unwrap_or_else(|e| e),
             || self.ends(),
             |time| {
                 look(&owner.device)?;
                 std::thread::sleep(time);
+                steps.done("refill_retry");
                 Ok(())
             },
         );
@@ -538,13 +564,13 @@ impl First {
 
     /// Take every image that is free now, without a wait. It is enough if
     /// NEEDED reservations hold one, whichever they are.
-    fn hold_free(&self, owner: &Factory, pool: &Pool) -> Result<Status> {
+    fn hold_free(&self, owner: &Factory, pool: &Pool, steps: &Steps) -> Result<Status> {
         let (mut held, mut free) = (0, true);
         for r in &self.reservations {
             if !free && r.ledger.lock().map_err(|_| FAILED)?.held.is_none() {
                 continue;
             }
-            match self.hold(owner, pool, r)? {
+            match self.hold(owner, pool, r, steps)? {
                 Status::SUCCESS => held += 1,
                 Status::NOT_READY | Status::TIMEOUT => free = false,
                 error => return Err(error),
@@ -558,12 +584,13 @@ impl First {
     }
 
     /// Have an image in this reservation. One attempt, without a wait.
-    fn hold(&self, owner: &Factory, pool: &Pool, r: &Reservation) -> Result<Status> {
+    fn hold(&self, owner: &Factory, pool: &Pool, r: &Reservation, steps: &Steps) -> Result<Status> {
         if owner.health.lost() {
             return Err(Status::ERROR_DEVICE_LOST);
         }
         // The claimant only tries this lock, and holds it for one fence query.
         let mut ledger = r.ledger.lock().map_err(|_| FAILED)?;
+        steps.done("reserve_ledger");
         if ledger.held.is_some() && !self.reap(owner, pool, r, &mut ledger)? {
             return Ok(Status::SUCCESS);
         }
@@ -574,10 +601,11 @@ impl First {
             unsafe { device.reset_fences(&[r.writable])? };
         }
         let mut index = 0;
+        steps.done("reserve_reset");
         // SAFETY: only this vacant reservation owns the acquire semaphore.
         // Prior handoff observed the GPU timeline, or cancellation observed
         // its drain fence.
-        let status = self.locked(owner, pool, || unsafe {
+        let status = self.locked_timed(owner, pool, steps, || unsafe {
             (self.acquire)(
                 device.handle(),
                 self.handle,
@@ -769,13 +797,14 @@ impl Direct {
         &mut self,
         handle: vk::SwapchainKHR,
         image: Written,
+        steps: &Steps,
     ) -> Result<Request> {
         let first = self.resources.first.clone().ok_or(FAILED)?;
         let slot = image.slot;
         if let Writer::Copy = image.by {
             first.await_real(&self.owner, slot)?;
         }
-        let request = self.hand_over(&first, handle, slot)?;
+        let request = self.hand_over(&first, handle, slot, steps)?;
         if let (Writer::Copy, Some(gpu), Some(trace)) = (image.by, &first.gpu, &self.trace) {
             let ordinal = self.copies + self.first_count();
             // SAFETY: the copy has finished, and only the next claim of this
@@ -791,6 +820,7 @@ impl Direct {
         first: &First,
         handle: vk::SwapchainKHR,
         slot: usize,
+        steps: &Steps,
     ) -> Result<Request> {
         if first.handle != handle || self.outstanding.is_some() {
             return Err(FAILED);
@@ -805,6 +835,7 @@ impl Direct {
         if booking.phase != Phase::Submitted || !booking.ready {
             return Err(FAILED);
         }
+        steps.done("handoff_ledger");
         let index = booking.index;
         let target = self
             .resources
@@ -821,10 +852,12 @@ impl Direct {
                 d.wait_for_fences(&[target.presented], true, TIMEOUT).inspect_err(|error| {
                     log!("framegen-vulkan: image handoff failed step=present-wait slot={slot} image={index} result={error:?}");
                 })?;
+                steps.done("handoff_fence");
                 d.reset_fences(&[target.presented]).inspect_err(|error| {
                     log!("framegen-vulkan: image handoff failed step=present-reset slot={slot} image={index} result={error:?}");
                 })?;
             }
+            steps.done("handoff_reset");
             target.pending = false;
             self.completed += 1;
         }

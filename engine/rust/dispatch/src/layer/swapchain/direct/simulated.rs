@@ -709,13 +709,17 @@ impl Screen {
         let generated = usize::from(generated && written.generated.is_some());
         if generated == 1 {
             let image = written.take(0, generated).unwrap();
-            let request = self.direct.written_request(swapchain(), image)?;
+            let request = self
+                .direct
+                .written_request(swapchain(), image, &Default::default())?;
             self.fill()?;
             self.present(request)?;
         }
         if real {
             let request = if let Some(image) = written.take(generated, generated) {
-                let request = self.direct.written_request(swapchain(), image)?;
+                let request =
+                    self.direct
+                        .written_request(swapchain(), image, &Default::default())?;
                 // SAFETY: the job waits for the copy that read the source.
                 let (status, _held) = unsafe { job.take().unwrap().release_held() };
                 status.result()?;
@@ -739,7 +743,7 @@ impl Screen {
     fn fill(&self) -> Result<()> {
         let d = &self.direct;
         match &d.resources.first {
-            Some(first) => first.fill(&d.owner, &d.pool, &mut |_| Ok(())),
+            Some(first) => first.fill(&d.owner, &d.pool, &Default::default(), &mut |_| Ok(())),
             None => Ok(()),
         }
     }

@@ -32,6 +32,7 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 | `reflex-wake` | Swapchain key, matching sleep start, time before the layer hold, planned hold duration and time just after the hold |
 | `output` | Source entry and admission times, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for, `application_mode` and `output_mode` as Vulkan present mode numbers, and the number of skipped generated images on the real output |
 | `presented` | Time on screen, clock, refresh period, flags, sequence number |
+| `output-stall` | Worker step, start and end on the monotonic clock and duration in ns. Join to `output` by context and ordinal. |
 | `discarded` | The compositor never showed it |
 | `generation-gpu` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, the source copy and G1 completion ticks, tick period, generated count and worker readiness time |
 | `copy-gpu`, `calibration` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, GPU ticks of each measured copy and, when supported, pairs of GPU and host time |
@@ -43,7 +44,9 @@ Join `generation-gpu` to `source` by `context` and `source`. The GPU writes `sou
 
 On the mixed producer, `entered_ns` marks entry to the game's present before the layer waits for an output set. The existing `arrival_ns` is sampled after [admission](frame.md#admission). Their difference includes any wait and the initial bookkeeping of the call. Use `entered_ns` for the game's present cadence when available. In watch mode both times refer to the first observed present of the group.
 
-For worker-paced output, compare `started_ns` (entry to the lower present) with `scheduled_ns` (the output slot). The [acquire and copy](output.md#copy-and-present) can run early, so `copy_begin_ns` and `copy_submit_return_ns` can precede the slot. The interval from copy submission to present can include a deliberate wait. A timely present alone does not establish that the compositor had a ready buffer.
+For worker-paced output, compare `started_ns` (entry to the presentation path, including its locks) with `scheduled_ns` (the output slot). The [acquire and copy](output.md#copy-and-present) can run early, so `copy_begin_ns` and `copy_submit_return_ns` can precede the slot. The interval from copy submission to present can include a deliberate wait. A timely present alone does not establish that the compositor had a ready buffer.
+
+With pacing logging enabled, a worker that starts at least 1 ms late or spends at least 1 ms presenting reports up to six steps lasting at least 1 ms. The timer for `slot_watch` and `slot_sleep` counts only time past the slot. Direct handoff, reservation, queue and swapchain lock acquisition, Wayland feedback and the lower Vulkan calls have separate markers. `driver_acquire` covers the reservation's image request and `driver_present` covers the lower present call after both locks. Times include any interruption of the thread. Short steps can add up to a delay without any one of them crossing the threshold.
 
 `presented` and `discarded` need `FGVK_PACING_PROFILE_WAYLAND` as well. The trace then asks for feedback with every present.
 

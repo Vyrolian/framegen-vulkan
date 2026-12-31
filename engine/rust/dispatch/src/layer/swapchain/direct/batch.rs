@@ -17,7 +17,7 @@ use crate::{
     images::Held,
     layer::{
         dmabuf,
-        surface::{Skip, Trace},
+        surface::{Skip, Steps, Trace},
     },
     present, release,
 };
@@ -220,12 +220,14 @@ impl Group {
             if index >= show.generated && index < generated {
                 continue;
             }
+            let steps = Steps::begin(self.direct.trace.as_ref());
             let slot = match &mut show.slots {
                 Some(slots) => Some(self.next_slot(slots, index)?),
                 None => None,
             };
+            steps.done("recycle");
             let (mut request, suboptimal) = match written.take(index, generated) {
-                Some(image) => (self.written_output(image)?, false),
+                Some(image) => (self.written_output(image, &steps)?, false),
                 None => self.copy_output(
                     frame,
                     index,
@@ -233,11 +235,13 @@ impl Group {
                     show.releases_copy(index, outputs, placed),
                 )?,
             };
-            self.hold_ahead(frame)?;
+            steps.done("prepare_image");
+            self.hold_ahead(frame, &steps)?;
+            steps.done("refill");
             // Everything is ready ahead of the slot, before the game's next work
             // can hold it up. Only the present waits, without queue locks.
             if let Some(target) = slot.filter(|_| due.is_none()) {
-                self.wait_until_slot(frame, target)?;
+                self.wait_until_slot(frame, target, &steps)?;
             }
             // The application gets its image back when the frame is due, not when
             // it was copied. Where the images set its pace, one that is back sooner
@@ -267,7 +271,7 @@ impl Group {
                 self.sample();
             }
             let ordinal = if real { 0 } else { index + 1 };
-            self.present_output(request, suboptimal, ordinal, target)?;
+            self.present_output(request, suboptimal, ordinal, target, &steps)?;
             if let Some(deadline) = show.tail {
                 self.operation = "readiness";
                 let plan = frame.ok_or(FAILED)?;
@@ -443,17 +447,24 @@ impl Group {
         Ok(target)
     }
 
-    fn wait_until_slot(&mut self, frame: Option<&pipeline::Plan>, target: Instant) -> Result<()> {
+    fn wait_until_slot(
+        &mut self,
+        frame: Option<&pipeline::Plan>,
+        target: Instant,
+        steps: &Steps,
+    ) -> Result<()> {
         if let Some(plan) = frame {
             let d = &self.direct;
             plan.watch(&d.owner.device, target, d.owner.lateness, &mut self.watched)?;
         }
+        steps.done("slot_watch");
         wait_until(target);
+        steps.done("slot_sleep");
         Ok(())
     }
 
     /// Replace the screen image that is about to leave.
-    fn hold_ahead(&mut self, frame: Option<&pipeline::Plan>) -> Result<()> {
+    fn hold_ahead(&mut self, frame: Option<&pipeline::Plan>, steps: &Steps) -> Result<()> {
         let d = &self.direct;
         let Some(first) = &d.resources.first else {
             return Ok(());
@@ -463,7 +474,7 @@ impl Group {
         // fence, so retirement would wait for it in vain.
         self.operation = "reserve-next";
         let watched = &mut self.watched;
-        first.fill(&d.owner, &d.pool, &mut |device| match frame {
+        first.fill(&d.owner, &d.pool, steps, &mut |device| match frame {
             Some(plan) => plan.look(device, watched),
             None => Ok(()),
         })
@@ -506,7 +517,7 @@ impl Group {
 
     /// An output that is already in its screen image. Never read the unused
     /// private output of a generated one.
-    fn written_output(&mut self, image: Written) -> Result<Request> {
+    fn written_output(&mut self, image: Written, steps: &Steps) -> Result<Request> {
         let d = &mut self.direct;
         let by = image.by;
         self.operation = match by {
@@ -519,7 +530,7 @@ impl Group {
                 Writer::Copy => trace.real_placed(),
             }
         }
-        let request = d.written_request(self.handle, image)?;
+        let request = d.written_request(self.handle, image, steps)?;
         if let Writer::Copy = by {
             self.operation = "real-placed-release";
             let job = self.jobs[0].take().ok_or(FAILED)?;
@@ -591,6 +602,7 @@ impl Group {
         suboptimal: bool,
         ordinal: usize,
         from: u64,
+        steps: &Steps,
     ) -> Result<()> {
         let d = &mut self.direct;
         let metadata = request.metadata;
@@ -607,11 +619,12 @@ impl Group {
         let submit = || {
             let output = d.resources.direct.as_deref();
             let called = Instant::now();
-            let reply = request.on_private(
+            let reply = request.on_private_timed(
                 &d.owner.private,
                 &d.pool,
                 self.present,
                 output.map(|o| (o, show)),
+                steps,
             );
             self.calls
                 .left(ordinal == 0, called.elapsed().as_nanos() as u64);
@@ -622,7 +635,7 @@ impl Group {
             d.record(reply)
         };
         let status = match &trace {
-            Some(t) => t.present(copies, ordinal, submit),
+            Some(t) => t.present_timed(copies, ordinal, steps, submit),
             None => submit(),
         };
         d.trace = trace;
