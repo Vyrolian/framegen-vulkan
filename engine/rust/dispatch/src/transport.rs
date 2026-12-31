@@ -467,11 +467,7 @@ impl Job {
                         Lane::Copy => pool.private.submit_copy(submit, &request, fence),
                     }
                 };
-                if target.is_none() && fence != vk::Fence::null() {
-                    retry_allocation(send)
-                } else {
-                    send()
-                }
+                retry_allocation(send)
             })
         })
     }

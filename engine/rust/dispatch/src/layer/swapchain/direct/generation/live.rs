@@ -12,9 +12,9 @@ use crate::{
         surface::{Frame, Refresh, Routes, Trace, Wait},
         swapchain::reflex::{self, Reflex, Timing},
     },
-    release::{self, Token},
+    release::{self, InputHold, Token},
 };
-use ash::vk;
+use ash::vk::{self, Result as Status};
 use fgvk_config::{Entry, Identity};
 use fgvk_policy::{
     holder::Holder,
@@ -451,7 +451,7 @@ impl Latency {
         let (last, end) = last.unwrap_or((self.source, 0));
         self.wait = Wait {
             ready: time(ready),
-            first: time(arrival.first),
+            first: work.map_or(0, |w| w.first.ns()),
             dry: time(arrival.dry),
             returned: returned.map_or(0, |r| r.at.ns()),
             release: returned
@@ -537,6 +537,9 @@ impl Live {
         };
         let mut generator = build(profile.resources);
         let model = |r: Resources| (r.optical_flow, r.dll);
+        if matches!(generator, Err(Status::ERROR_DEVICE_LOST)) {
+            return Err(Status::ERROR_DEVICE_LOST);
+        }
         if generator.is_err() && model(profile.resources) != model(startup.resources) {
             // An edited model must not cost the game its swapchain.
             log!("framegen-vulkan: the selected model does not start, using the one from the start of the game");
@@ -744,7 +747,13 @@ impl Live {
         let release = due + delay as u64;
         self.latency.source += 1;
         let was_predicting = self.token.predicting_input();
-        self.token.set_input_prediction(predicting);
+        self.token.set_input_hold(if predicting {
+            InputHold::Prediction
+        } else if gate && !holder.layer() {
+            InputHold::Reflex
+        } else {
+            InputHold::Ordinary
+        });
         let slowest = goal.prediction_interval(
             predicting || delayed && rules[Rule::Prediction] != 0,
             interval,
@@ -868,6 +877,7 @@ impl Live {
         let color = self.color;
         let (profiles, dlls) = (&self.profiles, &self.dlls);
         let first = &self.first;
+        let mut lost = false;
         let handoff = self.runtime.poll(
             release::now().ns(),
             |resources| {
@@ -885,36 +895,50 @@ impl Live {
             |old| {
                 let signaled = |fence| {
                     // SAFETY: the slot fence remains live until the next copy.
-                    let status = unsafe { owner.device.get_fence_status(fence) };
-                    status == Ok(true)
+                    unsafe { owner.device.get_fence_status(fence) }
                 };
                 let reached = |timeline, value| {
                     // SAFETY: the mixed release timeline belongs to the
                     // swapchain pool.
-                    let done = unsafe { owner.device.get_semaphore_counter_value(timeline) };
-                    done.is_ok_and(|done| done >= value)
+                    unsafe { owner.device.get_semaphore_counter_value(timeline) }
+                        .map(|done| done >= value)
                 };
-                let transferred = match previous {
-                    super::Previous::Fence(fence) => fence.is_none_or(signaled),
-                    super::Previous::Ring { pending, pool } => {
-                        use crate::images::Lane;
-                        // A skipped real image can still wait on the old generator
-                        // on the private lane after all copies have completed.
-                        !pending
-                            && [Lane::Copy, Lane::Private].into_iter().all(|lane| {
-                                pool.submitted(lane).is_none_or(|(handle, value)| {
-                                    value == 0 || reached(handle, value)
-                                })
-                            })
+                let ready = || -> Result<bool> {
+                    match previous {
+                        super::Previous::Fence(Some(fence)) if !signaled(fence)? => {
+                            return Ok(false)
+                        }
+                        super::Previous::Fence(_) => {}
+                        super::Previous::Ring { pending, pool } => {
+                            use crate::images::Lane;
+                            // A skipped real image can still wait on the old generator
+                            // on the private lane after all copies have completed.
+                            if pending {
+                                return Ok(false);
+                            }
+                            for lane in [Lane::Copy, Lane::Private] {
+                                if let Some((handle, value)) = pool.submitted(lane) {
+                                    if value != 0 && !reached(handle, value)? {
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
                     }
+                    old.ready(signaled)
                 };
-                if transferred && old.ready() {
-                    Drain::Idle
-                } else {
-                    Drain::BackendBusy
+                match ready() {
+                    Ok(true) => Drain::Idle,
+                    other => {
+                        lost = other == Err(Status::ERROR_DEVICE_LOST);
+                        Drain::BackendBusy
+                    }
                 }
             },
         );
+        if lost {
+            return Err(Status::ERROR_DEVICE_LOST);
+        }
         match handoff {
             Handoff::Committed { retired, revision } => {
                 // SAFETY: the worker and provider have both established idle.
@@ -930,6 +954,7 @@ impl Live {
                 self.counts.bypassed += 1;
                 return Ok(0);
             }
+            Handoff::Retry(Status::ERROR_DEVICE_LOST) => return Err(Status::ERROR_DEVICE_LOST),
             Handoff::Retry(error) => {
                 log!("framegen-vulkan: live replacement retry {error:?}");
             }

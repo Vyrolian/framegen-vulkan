@@ -259,10 +259,8 @@ impl<'a> Profile<'a> {
         if old.lighter != new.lighter {
             applied.resources.lighter = self.resources.lighter;
         }
-        if old.target != new.target {
-            applied.resources.target = self.resources.target;
-        }
-        if applied.demand() > capacity {
+        // The target and its generation capacity belong to the same plan.
+        if old.target != new.target || applied.demand() > capacity {
             applied.resources.multiplier = self.resources.multiplier;
             applied.resources.target = self.resources.target;
         }

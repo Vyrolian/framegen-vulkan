@@ -504,6 +504,7 @@ fn factory(copies: Copies) -> Factory {
             lateness: Default::default(),
             memory: Default::default(),
             queues: vec![queue(9)],
+            application_families: vec![0],
             foreign: Default::default(),
             graphics: 0,
             compute: 2,
@@ -795,7 +796,7 @@ fn closing_joins_both_placement_signals_after_an_aborted_batch() {
     driver(|d| {
         assert_eq!(d.timelines.insert(point.0, point.1 - 1), Some(point.1));
         d.delayed = Some(point);
-        d.fail = Some((d.calls + 1..d.calls + 2, MEMORY));
+        d.fail = Some((d.calls + 1..d.calls + 3, MEMORY));
     });
     // SAFETY: the accepted copy consumed the source waits.
     assert_eq!(unsafe { job.release(&[], vk::Fence::null()) }, MEMORY);

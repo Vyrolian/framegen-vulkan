@@ -115,6 +115,8 @@ Values of zero are left out. All waits block all commands. It signals the genera
 
 **The game's present fence.** If the present carried a fence, an empty submission signals it now. Everything that it covers has been consumed, because the presented image belongs to the layer.
 
+The transport takes responsibility for that fence as soon as the driver accepts the signal, before it polls a reservation for a real frame. A later placement failure cannot send the fence a second time. Consumption of wait semaphores is tracked separately. Known device loss suppresses the fallback signal.
+
 **The real frame.** If the profile wants [real frames copied on the game's queue](output.md#real-frames-on-the-games-queue), the batch shows its real frame and the game asks for no display time of its own, the copy follows here.
 
 ### Which samples are generated

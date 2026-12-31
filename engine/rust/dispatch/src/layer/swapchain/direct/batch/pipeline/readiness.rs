@@ -146,7 +146,7 @@ fn reaches(
 /// At full refresh, FIFO itself separates the images. Give the driver one
 /// refresh to deliver each image. A late first image need not move the rest.
 fn fifo_slots(times: [Instant; MAX], step: Duration, now: Instant) -> Slots {
-    Slots::exact(times.map(|at| at.checked_sub(step).unwrap_or(now).max(now)))
+    Slots::fifo(times.map(|at| at.checked_sub(step).unwrap_or(now).max(now)))
 }
 
 impl Plan {
@@ -553,6 +553,10 @@ mod tests {
     fn full_fifo_advances_each_submission_by_at_most_one_refresh() {
         let origin = Instant::now();
         let ms = |n| origin + Duration::from_millis(n);
+        let times = std::array::from_fn(|i| ms(8 * (i as u64 + 1)));
+        let mut slots = fifo_slots(times, Duration::from_millis(8), origin);
+        assert_eq!(slots.target(0, None), origin);
+        assert_eq!(slots.target(1, Some(ms(5))), ms(8));
         for ready in [0, 7, 18, 30] {
             let times = std::array::from_fn(|i| ms(6 * (i as u64 + 1)));
             let mut slots = fifo_slots(times, Duration::from_millis(6), ms(ready));

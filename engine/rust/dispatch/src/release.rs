@@ -120,10 +120,17 @@ impl Returns {
     }
 }
 
+#[repr(u32)]
+pub(crate) enum InputHold {
+    Ordinary = 0,
+    Reflex,
+    Prediction,
+}
+
 #[derive(Default)]
 pub struct Owner {
     retired: AtomicBool,
-    input_prediction: AtomicBool,
+    input_hold: AtomicU32,
     run: AtomicU32,
     outstanding: AtomicU32,
     /// Presents since the last consumed token, even if no new token was offered.
@@ -144,14 +151,19 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Owner {
-    pub(crate) fn set_input_prediction(&self, active: bool) {
-        if self.input_prediction.load(Relaxed) != active {
-            self.input_prediction.store(active, Release);
+    pub(crate) fn set_input_hold(&self, hold: InputHold) {
+        let value = hold as u32;
+        if self.input_hold.load(Relaxed) != value {
+            self.input_hold.store(value, Release);
         }
     }
 
     pub(crate) fn predicting_input(&self) -> bool {
-        self.input_prediction.load(Acquire)
+        self.input_hold.load(Acquire) == InputHold::Prediction as u32
+    }
+
+    pub(crate) fn input_held(&self) -> bool {
+        self.input_hold.load(Acquire) != InputHold::Ordinary as u32
     }
 
     pub fn retired(&self) -> bool {
@@ -484,8 +496,8 @@ impl Gate {
                 continue;
             };
             // A wait armed just before the switch must not also
-            // take the predictor's delay for the same source.
-            if owner.retired() || owner.predicting_input() {
+            // add another hold to the same source.
+            if owner.retired() || owner.input_held() {
                 continue;
             }
             let at = owner.gpu.at(entry.point, now);
@@ -507,10 +519,7 @@ impl Gate {
             }
             if let Some(owner) = e.owner.upgrade() {
                 owner.settle();
-                if now.since(e.registered) <= MAX_AGE
-                    && !owner.retired()
-                    && !owner.predicting_input()
-                {
+                if now.since(e.registered) <= MAX_AGE && !owner.retired() && !owner.input_held() {
                     owner.missed.store(0, Relaxed);
                     owner.run.fetch_add(1, Relaxed);
                     owner.kinds.fetch_or(e.kind as u32, Relaxed);
@@ -734,17 +743,32 @@ mod tests {
         let gate = Gate::new();
         let owner = Arc::new(Owner::default());
         token(&gate, &owner, 2, 50, 0);
-        owner.set_input_prediction(true);
+        owner.set_input_hold(InputHold::Prediction);
         assert!(gate
             .semaphores([(semaphore(7), 2)].into_iter(), at(5), at(8))
             .is_none());
         assert!(gate.is_empty());
         assert_eq!(owner.kinds(), 0);
-        owner.set_input_prediction(false);
+        owner.set_input_hold(InputHold::Ordinary);
         token(&gate, &owner, 3, 50, 0);
         assert!(gate
             .semaphores([(semaphore(7), 3)].into_iter(), at(5), at(8))
             .is_some());
+    }
+
+    #[test]
+    fn a_driver_or_beat_hold_also_disarms_old_tokens() {
+        let gate = Gate::new();
+        let owner = Arc::new(Owner::default());
+        token(&gate, &owner, 2, 50, 0);
+        owner.set_input_hold(InputHold::Reflex);
+        assert!(!owner.predicting_input());
+        assert!(wait(&gate, 2, 5, at(8)).is_none());
+        assert!(gate.is_empty());
+        assert_eq!(owner.kinds(), 0);
+        owner.set_input_hold(InputHold::Ordinary);
+        token(&gate, &owner, 3, 60, 6);
+        assert!(wait(&gate, 3, 7, at(8)).is_some());
     }
 
     fn token(gate: &Gate, owner: &Arc<Owner>, value: u64, deadline: u64, now: u64) {

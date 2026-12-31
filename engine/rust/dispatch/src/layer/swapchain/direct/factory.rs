@@ -227,6 +227,8 @@ pub(in crate::layer::swapchain) struct Factory {
     pub(super) lateness: Duration,
     pub(super) memory: vk::PhysicalDeviceMemoryProperties,
     pub(super) queues: Vec<vk::Queue>,
+    /// Includes non-presenting families such as the game's upload queue.
+    pub(super) application_families: Vec<u32>,
     /// The application presents from another queue family. Shared by all
     /// swapchains of the device, whose later ones stay native.
     pub(super) foreign: Arc<AtomicBool>,
@@ -369,6 +371,7 @@ impl Factory {
                     .filter(|q| q.location.family == family)
                     .map(|q| q.handle)
                     .collect(),
+                application_families: queues.families.iter().map(|q| q.family).collect(),
                 foreign: Arc::default(),
                 graphics: family,
                 compute,
@@ -603,9 +606,11 @@ impl Factory {
         let setup = resources
             .allocate(&owner, state, handle, app, pool.count())
             .and_then(|()| {
-                let registration = self
-                    .layouts
-                    .track_with_usage(&resources.sources, app.image_usage)?;
+                let registration = self.layouts.track_with_usage(
+                    &resources.sources,
+                    app.image_usage,
+                    self.split().is_some(),
+                )?;
                 let images = wsi::Images::new(&pool, resources.sources.clone().into_boxed_slice())?;
                 let schedule = self
                     .group_size

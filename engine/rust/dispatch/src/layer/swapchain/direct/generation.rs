@@ -574,10 +574,17 @@ impl Generator {
 
     /// The caller checks the outstanding transfers separately. An unused
     /// exchange has no backend submissions to drain.
-    fn ready(&self) -> bool {
+    fn ready(&self, signaled: impl Fn(vk::Fence) -> Result<bool>) -> Result<bool> {
+        // A rejected generation can leave a source outside the backend's
+        // pending batches. A timeline signal alone does not retire its fence.
+        for source in self.sources.iter().filter(|s| s.pending) {
+            if !signaled(source.fence)? {
+                return Ok(false);
+            }
+        }
         match &self.context {
-            Some(context) => context.ready() == Ok(true),
-            None => self.inputs == 0 && !self.quarantined,
+            Some(context) => context.ready(),
+            None => Ok(self.inputs == 0 && !self.quarantined),
         }
     }
 
@@ -1283,9 +1290,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retiring_a_generator_checks_abandoned_source_fences() {
+        let mut generator = Generator::default();
+        generator.sources[0].pending = true;
+        generator.sources[0].fence = vk::Fence::from_raw(17);
+        assert_eq!(
+            generator.ready(|f| {
+                assert_eq!(f.as_raw(), 17);
+                Ok(false)
+            }),
+            Ok(false)
+        );
+        let lost = vk::Result::ERROR_DEVICE_LOST;
+        assert_eq!(generator.ready(|_| Err(lost)), Err(lost));
+        assert_eq!(generator.ready(|_| Ok(true)), Ok(true));
+    }
+
+    #[test]
     fn a_failed_first_attachment_leaves_the_exchange_unused_and_retirable() {
         let mut generator = Generator::default();
-        assert!(generator.ready());
+        assert_eq!(generator.ready(|_| unreachable!()), Ok(true));
         for error in [
             vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
             vk::Result::ERROR_OUT_OF_HOST_MEMORY,
@@ -1293,7 +1317,7 @@ mod tests {
         ] {
             assert_eq!(generator.ensure_attached(|_| Err(error)), Ok(false));
             assert!(generator.context.is_none());
-            assert!(generator.ready());
+            assert_eq!(generator.ready(|_| unreachable!()), Ok(true));
             assert_eq!((generator.inputs, generator.release), (0, 0));
             assert!(generator.sources.iter().all(|slot| !slot.pending));
         }

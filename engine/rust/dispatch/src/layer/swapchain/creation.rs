@@ -65,12 +65,13 @@ impl Attempt {
             Status::ERROR_INITIALIZATION_FAILED
                 | Status::ERROR_FORMAT_NOT_SUPPORTED
                 | Status::ERROR_FEATURE_NOT_PRESENT
+                | Status::ERROR_OUT_OF_HOST_MEMORY
                 | Status::ERROR_OUT_OF_DEVICE_MEMORY
         );
         if tried.packed && smaller_usage {
             self.packed = false;
             self.old = vk::SwapchainKHR::null();
-            log!("framegen-vulkan: packed HDR10 storage rejected ({error:?}), retrying with blit");
+            log!("framegen-vulkan: packed HDR10 storage rejected ({error:?}), retrying without optional storage");
             return true;
         }
         if tried.uncompressed && self.retry_compute_copy(error) {
@@ -104,6 +105,7 @@ impl Attempt {
                     | Status::ERROR_FEATURE_NOT_PRESENT
                     | Status::ERROR_FORMAT_NOT_SUPPORTED
                     | Status::ERROR_COMPRESSION_EXHAUSTED_EXT
+                    | Status::ERROR_OUT_OF_HOST_MEMORY
                     | Status::ERROR_OUT_OF_DEVICE_MEMORY
             )
         {
@@ -462,4 +464,10 @@ fn a_refused_request_leaves_out_one_thing_at_a_time_and_the_route_last() {
         assert!(!attempt.refused(error, &left(&attempt), || true));
     }
     assert!(attempt.first && attempt.timed && attempt.allow.compute);
+    attempt.packed = true;
+    attempt.allow.separate_copy = true;
+    for _ in 0..3 {
+        assert!(attempt.refused(S::ERROR_OUT_OF_HOST_MEMORY, &left(&attempt), || panic!()));
+    }
+    assert!(!attempt.packed && !attempt.allow.separate_copy && !attempt.first);
 }

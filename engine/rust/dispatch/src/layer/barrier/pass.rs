@@ -285,7 +285,7 @@ mod tests {
         let image = vk::Image::from_raw(13);
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
         assert_eq!(layouts.usage(image), Ok(None));
-        let registration = layouts.track_with_usage(&[image], usage).unwrap();
+        let registration = layouts.track_with_usage(&[image], usage, false).unwrap();
         assert_eq!(layouts.usage(image), Ok(Some(usage)));
         let input = vk::ImageViewCreateInfo::default().image(image);
         let mut override_usage = vk::ImageViewUsageCreateInfo::default().usage(usage);

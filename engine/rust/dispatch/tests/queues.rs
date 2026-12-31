@@ -20,6 +20,7 @@ const fn wish(copies: CopyMode) -> Wish {
         copies: Some(copies),
         dma_buf: true,
         hidden_transfer: false,
+        graphics_only: false,
     }
 }
 const ENABLED: Wish = wish(CopyMode::Compute);

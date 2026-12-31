@@ -252,6 +252,7 @@ fn for_card(state: &Instance, card: &Physical) -> Wish {
     wish(
         profile.as_ref().map(swapchain::Profiles::copy_queue),
         surface::compute_output(output),
+        surface::compute_remains(),
         surface::direct_output(output),
         swapchain::gamescope(),
         std::env::var_os("FGVK_RADV_TRANSFER").is_some_and(|v| v == "1"),
@@ -261,13 +262,16 @@ fn for_card(state: &Instance, card: &Physical) -> Wish {
 fn wish(
     profile: Option<CopyMode>,
     compute: bool,
+    compute_fallback: bool,
     direct: bool,
     gamescope: bool,
     hidden_transfer: bool,
 ) -> Wish {
+    let dma_buf = profile.is_some() && direct && !gamescope;
     Wish {
         copies: profile.map(|mode| if compute { mode } else { CopyMode::Compute }),
-        dma_buf: profile.is_some() && direct && !gamescope,
+        dma_buf,
+        graphics_only: !compute && !compute_fallback && !dma_buf,
         hidden_transfer,
     }
 }
@@ -566,7 +570,7 @@ unsafe extern "system" fn create_device(
             }
             let queues = Reservation::new(&caps, for_card(&state, &caps));
             if queues.graphics_only {
-                log!("framegen-vulkan: Kepler or Maxwell, using graphics output only");
+                log!("framegen-vulkan: using graphics output only");
             }
             let setup = Setup {
                 create: state.commands.create,
@@ -694,9 +698,20 @@ fn publish_device(
     }
     // SAFETY: all live handles are from this newly created device.
     let key = unsafe { dispatch_key(lower.handle.as_raw()) };
+    let multiple_families = created.queues.as_ref().is_some_and(|queues| {
+        queues
+            .families
+            .iter()
+            .any(|q| q.family != queues.work.location.family)
+    });
     // SAFETY: all recording hooks use this device's lower resolver.
-    let barriers =
-        unsafe { barrier::Commands::load(lower, instance.private_probe || instance.independent) };
+    let barriers = unsafe {
+        barrier::Commands::load(
+            lower,
+            instance.private_probe || instance.independent,
+            multiple_families,
+        )
+    };
     let swapchains = if created.queues.is_some() || native_wsi {
         // SAFETY: the swapchain extension is enabled for this device.
         match unsafe {
@@ -762,7 +777,10 @@ mod tests {
             for direct in [true, false] {
                 for gamescope in [true, false] {
                     let mode = Some(CopyMode::Transfer);
-                    let selected = wish(mode, compute, direct, gamescope, false);
+                    let selected = wish(mode, compute, true, direct, gamescope, false);
+                    assert!(!selected.graphics_only);
+                    let forced = wish(mode, compute, false, direct, gamescope, false);
+                    assert_eq!(forced.graphics_only, !compute && !selected.dma_buf);
                     assert_eq!(selected.dma_buf, direct && !gamescope);
                     assert_eq!(
                         selected.copies,
@@ -776,7 +794,7 @@ mod tests {
 
                     // The launcher can expose a transfer queue even on a
                     // card that the profile leaves to the game.
-                    let other = wish(None, compute, direct, gamescope, true);
+                    let other = wish(None, compute, true, direct, gamescope, true);
                     assert_eq!(other.copies, None);
                     assert!(!other.dma_buf && other.hidden_transfer);
                 }

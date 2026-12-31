@@ -168,6 +168,8 @@ hitched():       this batch finished a source and a step before its slot, so bat
 
 ## Slots
 
+Record a worker departure at the call to submit the output, after any presentation feedback dispatch. A submission made ahead of its display time still counts as leaving at its slot.
+
 The [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) scale the early smoothing term after division by the number of outputs, then scale the additional per-image allowance independently. The midpoint estimate uses the selected outlier filter, then applies the strength to the positive difference before limiting it to the configured fraction (at most 1/16 of a slot). At Target FPS the delay reserve is measured in 64ths of a slot, the memory setting limits window doublings and the recovery limit sets the maximum temporary output speedup in tenths of a percent.
 
 Target rate times are used as they are. The times of a fixed multiplier go through two corrections. For the previous batch's last output, `slot` is when it was due and `left` when it really left, `n` is the number of outputs.

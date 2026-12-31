@@ -29,6 +29,8 @@ Only `Present` makes the present itself wait for the deadline. The release contr
 
 ## Tokens
 
+When the driver, the simulation beat or the input predictor owns the release, no present ID or signal may add a second delay. Matching a previously armed token during that time consumes it without activating the ordinary wait path. Time since the last Reflex sleep continues to advance on presents even when the game clears its mode request.
+
 A token connects a present with the game's later wait. It has a kind, a key (the semaphore or swapchain handle), a value, a *point* and the owning swapchain. The point is the deadline together with the number of the present. There are three kinds:
 
 | Kind | Registered when | Matched by |

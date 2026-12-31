@@ -7,6 +7,17 @@ mod slots;
 use slots::{Last, Slots, MAX};
 use std::time::{Duration, Instant};
 
+#[test]
+fn fifo_keeps_the_refresh_after_a_late_departure() {
+    let start = Instant::now();
+    let ms = |n| start + Duration::from_millis(n);
+    let times = [start, ms(8), ms(16), ms(24), ms(32)];
+    for (mut slots, expected) in [(Slots::fifo(times), ms(8)), (Slots::exact(times), ms(13))] {
+        assert_eq!(slots.target(0, None), start);
+        assert_eq!(slots.target(1, Some(ms(5))), expected);
+    }
+}
+
 /// What the C++ renderer answered, recorded before its removal at 817e76db.
 const RECORDED: &str = include_str!("golden/slots.txt");
 

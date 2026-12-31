@@ -253,11 +253,15 @@ mod tests {
     fn the_application_goes_on_at_the_release_and_no_faster_than_it_asked_for() {
         let (anti_lag, token) = (AntiLag::default(), Token::default());
         anti_lag.track(&token);
-        present(&token, now() + 8 * MS);
-        assert!(update(&anti_lag, 1, 0, None) >= 7 * MS);
+        let first = now() + 8 * MS;
+        present(&token, first);
+        update(&anti_lag, 1, 0, None);
+        assert!(now() >= first);
         // A second frame before the next present starts one interval later.
+        // A late return from the first wait shortens the remaining sleep.
         let held = update(&anti_lag, 1, 0, Some(0));
-        assert!((4 * MS..50 * MS).contains(&held), "{held}");
+        assert!(now() >= first + 5 * MS);
+        assert!(held < 50 * MS, "{held}");
         present(&token, now());
         present(&token, now());
         assert!(update(&anti_lag, 1, 100, None) >= 9 * MS);

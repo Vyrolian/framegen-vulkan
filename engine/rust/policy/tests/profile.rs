@@ -361,6 +361,20 @@ fn editing_the_saved_fixed_cap_does_not_restart_target_pacing() {
 }
 
 #[test]
+fn pending_or_failed_exit_from_target_preserves_active_capacity() {
+    let mut target = GROW;
+    target.resources.target = 150;
+    let mut rt = Runtime::new(target, 4, Lease(0));
+    let edit = rt.edit(0, BASE, 1);
+    assert_eq!(edit.update.replacement, Replacement::Private);
+    assert_eq!(rt.applied().resources, target.resources);
+    let outcome = rt.poll(500 * MS, |_| Err(()), |_| Drain::Idle);
+    assert!(matches!(outcome, Handoff::Retry(())));
+    assert_eq!(rt.applied().resources, target.resources);
+    assert_eq!(rt.applied().demand(), 4);
+}
+
+#[test]
 fn fixed_limit_follows_the_applied_mode_through_both_live_handoffs() {
     let mut rt = Runtime::new(BASE, CAPACITY, Lease(0));
     let mut target = GROW;

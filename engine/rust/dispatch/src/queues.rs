@@ -27,6 +27,8 @@ pub(crate) const DMA: [&CStr; 7] = [
 /// What the profile, the launcher and the environment ask for.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Wish {
+    /// Both compute output and DMA-BUF are unavailable by request.
+    pub graphics_only: bool,
     /// Where to copy frames. None if the layer leaves this card to the game.
     pub copies: Option<CopyMode>,
     /// Frames may go to the window system without Vulkan.
@@ -104,7 +106,7 @@ fn legacy_nvidia(device: u32) -> bool {
 pub struct Reservation<'a> {
     pub(crate) card: &'a Physical,
     shown: Vec<Family>,
-    /// Kepler and Maxwell keep every private operation in the graphics family.
+    /// Hardware or explicit output overrides require the graphics family.
     pub graphics_only: bool,
     copies: Option<Copies>,
     /// Those copies need display images without compression.
@@ -118,7 +120,7 @@ impl<'a> Reservation<'a> {
         let mut this = Self {
             card,
             shown: families.clone(),
-            graphics_only: false,
+            graphics_only: wish.graphics_only,
             copies: None,
             uncompressed: false,
             dma_buf: wish.dma_buf && DMA.iter().all(|name| has(&card.extensions, name)),
@@ -148,6 +150,8 @@ impl<'a> Reservation<'a> {
             if let Some(graphics) = families.iter().position(graphics_family) {
                 self.hold_back(graphics);
             }
+        } else if self.graphics_only {
+            // Neither worker route is allowed.
         } else if nvidia && card.driver == vk::DriverId::NVIDIA_PROPRIETARY {
             if let Some(kind) = CopyQueue::nvidia(copies) {
                 self.reserve_nvidia(kind);
@@ -725,6 +729,19 @@ mod tests {
             dma_buf: true,
             ..Wish::default()
         };
+        let disabled = Wish {
+            graphics_only: true,
+            ..copies(CopyMode::Compute)
+        };
+        let visible: [_; 3] = shown(&card, disabled);
+        assert_eq!(visible.map(|f| f.queue_count), [1, 4, 1]);
+        let app = [Request::default()
+            .queue_family_index(0)
+            .queue_priorities(&[1.0])];
+        assert!(Reservation::new(&card, disabled)
+            .plan(&app)
+            .worker
+            .is_none());
         let visible: [_; 3] = shown(&card, wish);
         assert_eq!(visible.map(|f| f.queue_count), [1, 4, 1]);
         assert_eq!(visible.map(|f| f.queue_flags), raw.map(|f| f.queue_flags));

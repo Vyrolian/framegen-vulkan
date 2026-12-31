@@ -250,15 +250,6 @@ impl Group {
             let target = self.address(&mut request, index, slot, due.as_ref());
             if let Some(targets) = &mut targets {
                 self.clock.dispatch(targets.next().ok_or(FAILED)?);
-            } else {
-                // The compositor holds an output sent ahead of its slot. The
-                // next ones still follow the slot.
-                let now = Instant::now();
-                let slot = slot.unwrap_or(now);
-                self.previous = Some(Last {
-                    slot,
-                    left: slot.max(now),
-                });
             }
             let real = index >= generated;
             self.operation = if real {
@@ -271,7 +262,7 @@ impl Group {
                 self.sample();
             }
             let ordinal = if real { 0 } else { index + 1 };
-            self.present_output(request, suboptimal, ordinal, target, &steps)?;
+            self.present_output(request, suboptimal, ordinal, target, slot, &steps)?;
             if let Some(deadline) = show.tail {
                 self.operation = "readiness";
                 let plan = frame.ok_or(FAILED)?;
@@ -602,6 +593,7 @@ impl Group {
         suboptimal: bool,
         ordinal: usize,
         from: u64,
+        slot: Option<Instant>,
         steps: &Steps,
     ) -> Result<()> {
         let d = &mut self.direct;
@@ -619,6 +611,14 @@ impl Group {
         let submit = || {
             let output = d.resources.direct.as_deref();
             let called = Instant::now();
+            // Feedback dispatch can block before this closure runs. An early
+            // timed submission still belongs to its scheduled slot.
+            if let Some(slot) = slot {
+                self.previous = Some(Last {
+                    slot,
+                    left: slot.max(called),
+                });
+            }
             let reply = request.on_private_timed(
                 &d.owner.private,
                 &d.pool,

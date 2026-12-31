@@ -41,6 +41,8 @@ Wine presents HDR as pass-through on native Wayland. The layer remembers for eac
 
 ## Creating the lower swapchain
 
+Both host and device allocation failures can trigger a smaller request. Drop optional packed storage, the separate queue's compression request and extra reservations one at a time when present. A driver refusal of packed storage leaves private packed output available to Lossless Scaling.
+
 1. Drain the old swapchain, if the game passed one. See [replacing a swapchain](lifetime.md#replacing-a-swapchain).
 2. Check the table above.
 3. Choose a [route](#output-routes).
@@ -201,6 +203,10 @@ The generator has private input and output images. Sharing them with the game wo
 
 ## Layouts
 
+On split routes the game still requests exclusive images. Each private image returned to the game uses concurrent sharing across the route and every queue family the game requested, including upload queues. Private output images keep the narrower route list. Single-family routes keep the game's exclusive sharing.
+
+On a concurrent replacement, local queue-family indices become `QUEUE_FAMILY_IGNORED`, including for barriers that do not mention presentation. For a transfer between two game queues, the command pool identifies the recording family. The release half performs the layout transition and the acquire half uses the resulting layout. Each keeps its own access scope. Command buffer and pool destruction retire the mappings. Barriers on other images retain their ownership semantics.
+
 The game moves its images to `PRESENT_SRC_KHR` before it presents, but that layout is only valid for swapchain images. The layer therefore replaces it with `GENERAL` for the images that it allocated, everywhere the game can name it:
 
 - in `vkCmdPipelineBarrier`, `vkCmdWaitEvents`, their second versions, `vkCmdSetEvent2` and `vkTransitionImageLayout`,
@@ -212,4 +218,4 @@ An image view that inherits its usage gets the usage that the game asked for, si
 
 ## Presenting
 
-`vkQueuePresentKHR` goes to the managed path if it names exactly one managed swapchain. A present of several swapchains with a managed one among them is refused with `ERROR_UNKNOWN`, and its fences are signalled. All others are forwarded unchanged.
+`vkQueuePresentKHR` goes to the managed path if it names exactly one managed swapchain. A present of several swapchains with a managed one among them is refused with `ERROR_UNKNOWN`, and its fences are signalled. A device loss while signalling stops further submissions and returns `ERROR_DEVICE_LOST` for the batch. All other presents are forwarded unchanged.

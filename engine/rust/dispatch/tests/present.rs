@@ -116,7 +116,7 @@ fn mixed_batch_never_forwards_waits_and_signals_only_owned_fences() {
     let mut results = [Status::SUCCESS; 5];
     let waits = [vk::Semaphore::from_raw(6)];
     // A shorter list tests defensive handling without an out-of-bounds read.
-    let fences = [11, 12, 13, 0].map(vk::Fence::from_raw);
+    let fences = [10, 12, 13, 0].map(vk::Fence::from_raw);
     let mut fence = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
     let mut ids = vk::PresentIdKHR::default().present_ids(&[1, 2, 3, 4, 5]);
     let info = vk::PresentInfoKHR::default()
@@ -139,8 +139,26 @@ fn mixed_batch_never_forwards_waits_and_signals_only_owned_fences() {
     assert_eq!(results, [Status::ERROR_UNKNOWN; 5]);
     assert_eq!(
         take(),
-        [Call::Signal(44, 0, true, 11), Call::Signal(44, 0, true, 13)]
+        [Call::Signal(44, 0, true, 10), Call::Signal(44, 0, true, 13)]
     );
+}
+
+#[test]
+fn rejected_batch_stops_signaling_at_device_loss() {
+    let swaps = [1, 2].map(vk::SwapchainKHR::from_raw);
+    let mut results = [Status::SUCCESS; 2];
+    let fences = [11, 13].map(vk::Fence::from_raw);
+    let mut fence = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+    let info = vk::PresentInfoKHR::default()
+        .swapchains(&swaps)
+        .image_indices(&[0; 2])
+        .results(&mut results)
+        .push_next(&mut fence);
+    // SAFETY: both swaps have a fence and writable result.
+    let status = unsafe { dispatch(queue(), &info, &LOWER, &registry(), |_, _| unreachable!()) };
+    assert_eq!(status, Status::ERROR_DEVICE_LOST);
+    assert_eq!(results, [status; 2]);
+    assert_eq!(take(), [Call::Signal(44, 0, true, 11)]);
 }
 
 #[test]
@@ -198,6 +216,35 @@ fn managed_fence_transfers_once_even_on_unwind() {
                 assert_eq!(take(), [Call::Signal(44, 0, true, 10)]);
             }
         }
+    }
+}
+
+#[test]
+fn rejected_placement_cannot_resubmit_a_source_fence() {
+    let swaps = [vk::SwapchainKHR::from_raw(1)];
+    for (id, expected) in [
+        (10, Status::ERROR_OUT_OF_DATE_KHR),
+        (11, Status::ERROR_DEVICE_LOST),
+    ] {
+        let fences = [vk::Fence::from_raw(id)];
+        let mut next = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+        let info = vk::PresentInfoKHR::default()
+            .swapchains(&swaps)
+            .image_indices(&[0])
+            .push_next(&mut next);
+        // SAFETY: the mock submit records the single application fence.
+        let status = unsafe {
+            dispatch(queue(), &info, &LOWER, &registry(), |_, call| {
+                call.consume_waits();
+                if let Err(error) = call.signal_source(LOWER.submit, fences[0]) {
+                    return error;
+                }
+                // Failure polling the real reservation after accepting the fence.
+                Status::ERROR_OUT_OF_HOST_MEMORY
+            })
+        };
+        assert_eq!(status, expected);
+        assert_eq!(take(), [Call::Signal(44, 0, true, id)]);
     }
 }
 

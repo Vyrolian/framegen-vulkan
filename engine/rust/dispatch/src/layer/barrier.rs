@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Preserve the queried command spelling and all non-image arguments.
 mod pass;
+mod pools;
 use super::{dispatch_key, Proc, DEVICES, FAILED};
 use crate::{contain, layout::Layouts, loader};
 use ash::vk::{self, Handle, Result as Status};
@@ -10,6 +11,7 @@ use pass::{
     begin_pass, begin_pass2, begin_pass2_khr, create_framebuffer, create_pass, create_pass2,
     create_pass2_khr, create_view, destroy_framebuffer, destroy_pass, destroy_view,
 };
+use pools::{allocate_buffers, create_pool, destroy_pool, free_buffers};
 use std::{mem, slice, sync::Arc};
 
 // Bind the lower pointer and checked wrapper to the same command name.
@@ -19,14 +21,16 @@ macro_rules! commands {
         pub(super) struct Commands {
             pub(super) layouts: Arc<Layouts>,
             passes: Option<pass::Store>,
+            pools: Option<pools::Pools>,
             $($hook: Option<$ty>),+
         }
 
         impl Commands {
-            pub(super) unsafe fn load(device: &loader::Device, private: bool) -> Self {
+            pub(super) unsafe fn load(device: &loader::Device, private: bool, multiple_families: bool) -> Self {
                 Self {
                     layouts: Default::default(),
                     passes: private.then(|| pass::Store::new(device.handle)),
+                    pools: (private && multiple_families).then(pools::Pools::default),
                     $($hook: {
                         let name = concat!($name, "\0");
                         // SAFETY: each static command name fixes its signature.
@@ -48,6 +52,10 @@ macro_rules! commands {
 }
 
 commands! {
+    "vkCreateCommandPool" => create_pool: vk::PFN_vkCreateCommandPool,
+    "vkDestroyCommandPool" => destroy_pool: vk::PFN_vkDestroyCommandPool,
+    "vkAllocateCommandBuffers" => allocate_buffers: vk::PFN_vkAllocateCommandBuffers,
+    "vkFreeCommandBuffers" => free_buffers: vk::PFN_vkFreeCommandBuffers,
     "vkCreateImageView" => create_view: vk::PFN_vkCreateImageView,
     "vkDestroyImageView" => destroy_view: vk::PFN_vkDestroyImageView,
     "vkCreateFramebuffer" => create_framebuffer: vk::PFN_vkCreateFramebuffer,
@@ -134,14 +142,12 @@ unsafe fn legacy<'a>(
         let _ = command(buffer.as_raw(), |state| {
             if count == 0 || !state.layouts.active() {
                 next(state, images);
-            } else if let Err(error) = state
-                .layouts
-                .barriers(slice::from_raw_parts(images, count as usize), |out| {
-                    next(state, out.as_ptr())
-                })
-            {
+            } else if let Err(error) = state.layouts.barriers_for(
+                slice::from_raw_parts(images, count as usize),
+                || state.pools.as_ref()?.family(buffer),
+                |out| next(state, out.as_ptr()),
+            ) {
                 state.layouts.fail(buffer, error);
-                next(state, images);
             }
             Status::SUCCESS
         });
@@ -210,14 +216,12 @@ unsafe fn sync2(
         let _ = command(buffer.as_raw(), |state| {
             if count == 0 || !state.layouts.active() {
                 next(state, infos);
-            } else if let Err(error) = state
-                .layouts
-                .dependencies(slice::from_raw_parts(infos, count as usize), |out| {
-                    next(state, out.as_ptr())
-                })
-            {
+            } else if let Err(error) = state.layouts.dependencies_for(
+                slice::from_raw_parts(infos, count as usize),
+                || state.pools.as_ref()?.family(buffer),
+                |out| next(state, out.as_ptr()),
+            ) {
                 state.layouts.fail(buffer, error);
-                next(state, infos);
             }
             Status::SUCCESS
         });

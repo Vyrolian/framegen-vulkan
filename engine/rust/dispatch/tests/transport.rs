@@ -345,6 +345,38 @@ fn import_failure_disables_host_signals_for_every_pool_on_the_device() {
 }
 
 #[test]
+fn targeted_copies_and_fenceless_releases_retry_one_rejected_allocation() {
+    for copy in [true, false] {
+        let owner = private();
+        let images = pool(&owner, false).unwrap();
+        // SAFETY: the driver fixture only records these handles.
+        unsafe {
+            let image = images.acquire(0, sem(11), fence(0), false).unwrap();
+            let job = images.present(image.index).unwrap();
+            driver(|d| d.outcomes = [Status::ERROR_OUT_OF_HOST_MEMORY, Status::SUCCESS].into());
+            let status = if copy {
+                let target = CopyTarget {
+                    index: 1,
+                    acquired: sem(12),
+                    copied: sem(13),
+                    command: vk::CommandBuffer::from_raw(14),
+                    fence: fence(15),
+                };
+                job.copy(Lane::Private, &[sem(11)], target)
+            } else {
+                job.release(&[sem(11)], fence(0))
+            };
+            assert_eq!(status, Status::SUCCESS);
+            assert_eq!(owner.submitted(), Some((sem(101), 1)));
+        }
+        retire(images, owner);
+        let d = DRIVER.take();
+        assert_eq!(d.submits.len(), 3);
+        assert_eq!(d.submits[1], d.submits[2]);
+    }
+}
+
+#[test]
 fn fenced_release_retries_allocation_errors_once_and_failed_acquire_is_sticky() {
     let owner = private();
     let images = pool(&owner, false).unwrap();

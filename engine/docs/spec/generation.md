@@ -1,5 +1,7 @@
 # Making generated frames
 
+The offscreen `backend-probe lossless-hdr10 PATH` case reads a local DLL and compares all packed HDR10 pixels between a private run and a run alternating a booked direct first image with an unavailable one. Batches cover one through four generated images. The probe substitutes `GENERAL` at the final presentation barrier of its offscreen image and uses binary semaphores for the simulated acquisition and presentation.
+
 This chapter defines the generator: how its work is described, recorded and synchronized, which model runs, and which passes each model has. The code is the `fgvk-backend` crate and `dispatch/src/backend`. The generator knows nothing about swapchains or pacing. It gets images, a timeline and positions in time.
 
 What the optical flow shaders calculate is defined by their GLSL sources in `engine/rust/backend/shaders/sleet`, together with the trained weights in the `.f32` files there. The [code map](../RENDERER-ARCHITECTURE.md#built-in-midpoint-motion-model) explains their methods and their proofs. This chapter defines everything around them.

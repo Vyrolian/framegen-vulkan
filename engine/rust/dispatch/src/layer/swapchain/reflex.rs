@@ -414,11 +414,11 @@ impl Reflex {
         let mut state = self.lock();
         state.generating = generating;
         state.cap = cap;
+        self.unslept.fetch_add(1, Relaxed);
         let Some(request) = state.request else {
             return Timing::None;
         };
         let on = request.low_latency != vk::FALSE;
-        self.unslept.fetch_add(1, Relaxed);
         let replace = predict && generating && on && self.sleeping();
         let interval = reflex_interval_us(request.interval_us, on && !replace, generating, cap);
         if interval != state.forwarded_us || replace != state.replaced {
@@ -749,6 +749,14 @@ mod tests {
         assert!(limit.observe(true, 100.0) && !limit.sleeping());
         chains.sleep(handle, vk::Semaphore::from_raw(5), 2, 0);
         assert!(limit.sleeping());
+        // SAFETY: null clears the request on the mock swapchain.
+        unsafe { chains.request(handle, std::ptr::null()) };
+        for _ in 0..=UNSLEPT {
+            assert!(!limit.observe(true, 100.0));
+        }
+        // SAFETY: the mock driver reads the live input synchronously.
+        unsafe { chains.request(handle, &on) };
+        assert!(limit.observe(true, 100.0) && !limit.sleeping());
         SENT.take();
     }
 

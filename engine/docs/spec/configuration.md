@@ -73,7 +73,7 @@ A change is applied at the start of the next present:
 
 A generator is built for a *shape*: the model (built-in, or the number of the DLL), the flow scale, performance mode, and whether there is a target rate. A different shape needs a new one. So does a profile whose generated outputs exceed the images of the running generator.
 
-Until the new generator takes over, the fields that need it keep their old values. Everything else applies at once: on and off, the cap, and a multiplier that fits the images.
+Until the new generator takes over, the fields that need it keep their old values. Entering or leaving Target FPS keeps the target and multiplier together so the active generator retains its capacity. Otherwise on and off, the cap and a multiplier that fits the images apply at once.
 
 An applied change has these effects:
 
@@ -90,9 +90,9 @@ At most one replacement exists. Every present that generates polls it:
 
 1. **Waiting.** A new shape waits 500 ms, so that a moving slider does not build a generator for each step. An edit back to the running shape drops it. A further edit to the same shape updates it, a different shape starts again.
 2. **Building.** The new generator is built on the presenting thread, next to the old one. If that fails, the old one goes on, and the next try is after 5 s.
-3. **Draining.** From here on frames are shown without generated outputs, until the worker has no outstanding batch, both the copy and private timelines have passed their last releases, and the old generator's own work is complete.
+3. **Draining.** From here on frames are shown without generated outputs until the worker has no outstanding batch, both the copy and private timelines have passed their last releases, all submitted source fences have signaled and the old generator's own work is complete. Poll source fences even when a rejected generation left no backend batch.
 4. **Taking over.** The old generator is freed, the held back fields apply, the epoch counts up, the set index starts at zero, the pacer is cleared and three sources feed the new history.
 
 The worker drops its recorded copy commands when it sees a new epoch.
 
-A new swapchain, for example after a resolution change, uses the latest profile. If its model does not start, the model from the start of the process is used, so that an edit never costs the game its swapchain.
+A new swapchain, for example after a resolution change, uses the latest profile. If its model does not start, try the model from the start of the process. Device loss during creation, replacement or draining ends the operation immediately.

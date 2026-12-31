@@ -500,11 +500,10 @@ impl Producer {
             count,
             set,
             written,
-        } = match self.stage(&mut job, worker.pending(), &call, fence, &metadata) {
+        } = match self.stage(&mut job, worker.pending(), call, fence, &metadata) {
             Ok(staged) => staged,
             Err(error) => return self.fail(error),
         };
-        call.hand_off();
         let behind = turn.deadline.is_some() && behind(worker.depth(), self.mode.output());
         // Keep the source deadline for the present wait below.
         let within = turn.deadline.filter(|_| {
@@ -586,7 +585,7 @@ impl Producer {
         let token = &self.live.token;
         // Arm last. The application's next submission or ID wait follows.
         match id {
-            _ if token.tells() || token.predicting_input() => {}
+            _ if token.tells() || token.input_held() => {}
             Some(id) => GATE.record(
                 token,
                 Kind::PresentId,
@@ -628,12 +627,12 @@ impl Producer {
         &mut self,
         job: &mut Job,
         pending: bool,
-        call: &present::Managed<'_>,
+        call: present::Managed<'_>,
         fence: vk::Fence,
         metadata: &Metadata,
     ) -> Result<Staged> {
         with_stages(call.waits.len(), |masks| {
-            let bridge = Direct::bridge(&self.owner, &mut self.bridges, call)?;
+            let bridge = Direct::bridge(&self.owner, &mut self.bridges, &call)?;
             let waits = if bridge.is_some() {
                 bridge.as_slice()
             } else {
@@ -683,24 +682,15 @@ impl Producer {
             // The caller may wait on its fence as soon as this call returns,
             // so no later submission may name it. Everything it covers is
             // consumed here, because the presented image belongs to the layer.
+            let queue = call.queue;
             if let Some(point) = caller.accepted {
                 job.after_source(point);
-                if fence != vk::Fence::null() {
-                    // SAFETY: the caller holds access to its queue. The fence
-                    // follows the source copy that consumed the waits.
-                    crate::transport::retry_allocation(|| unsafe {
-                        (self.owner.device.fp_v1_0().queue_submit)(
-                            call.queue,
-                            0,
-                            std::ptr::null(),
-                            fence,
-                        )
-                    })
-                    .result()?;
-                }
+                // SAFETY: the caller owns this queue and its present fence.
+                unsafe { call.signal_source(self.owner.device.fp_v1_0().queue_submit, fence)? };
             } else {
                 // SAFETY: no source submission consumed these binaries.
                 unsafe { job.stage_for_compute(waits, masks, fence) }.result()?;
+                call.hand_off();
             }
             // A real frame that will be shown goes right behind its generation,
             // where no other work on the GPU can come between.
@@ -709,9 +699,7 @@ impl Producer {
                 held.filter(|_| uses.places && self.live.may_place_real(self.owner.unadvertised));
             if let (Some(images), Some(after)) = (images, caller.accepted) {
                 let source = (self.sources[job.index() as usize], self.extent);
-                if let Some((image, point)) =
-                    images.place(&self.owner, call.queue, source, after)?
-                {
+                if let Some((image, point)) = images.place(&self.owner, queue, source, after)? {
                     job.after_source(point);
                     real = Some(image);
                 }

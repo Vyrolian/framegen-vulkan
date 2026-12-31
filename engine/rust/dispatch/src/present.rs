@@ -39,6 +39,28 @@ impl Managed<'_> {
         self.handoff.set(true);
     }
 
+    /// Once the source submission has consumed the waits, an empty submission
+    /// on the same queue covers everything owned by the application.
+    ///
+    /// # Safety
+    /// The caller owns the queue and supplies its downstream submit command
+    /// and a null or idle, unsignaled application fence from this device.
+    pub unsafe fn signal_source(
+        self,
+        submit: vk::PFN_vkQueueSubmit,
+        fence: vk::Fence,
+    ) -> Result<(), Status> {
+        if fence != vk::Fence::null() {
+            // SAFETY: the source precedes this signal on the same queue.
+            crate::transport::retry_allocation(|| unsafe {
+                submit(self.queue, 0, ptr::null(), fence)
+            })
+            .result()?;
+        }
+        self.hand_off();
+        Ok(())
+    }
+
     /// An accepted submission waits on the application's semaphores. The
     /// call can no longer fail without having affected them.
     pub fn consume_waits(&self) {
@@ -100,17 +122,24 @@ pub unsafe fn dispatch<T>(
         {
             // SAFETY: all application arrays and extension nodes remain valid.
             let fences = unsafe { fences(info) };
+            let mut result = Status::ERROR_UNKNOWN;
             for (index, &handle) in handles.iter().enumerate() {
                 if registry.find(handle).is_some() {
                     // SAFETY: this rejected batch has not consumed any fences.
-                    unsafe { signal(lower, queue, fences.get(index).copied()) };
-                }
-                if !info.p_results.is_null() {
-                    // SAFETY: index is bounded by the writable result count.
-                    unsafe { info.p_results.add(index).write(Status::ERROR_UNKNOWN) };
+                    let sent = unsafe { signal(lower, queue, fences.get(index).copied()) };
+                    if sent == Status::ERROR_DEVICE_LOST {
+                        result = sent;
+                        break;
+                    }
                 }
             }
-            return Status::ERROR_UNKNOWN;
+            if !info.p_results.is_null() {
+                for index in 0..count {
+                    // SAFETY: the caller provided one writable result per handle.
+                    unsafe { info.p_results.add(index).write(result) };
+                }
+            }
+            return result;
         }
         match first {
             None => Status::ERROR_INITIALIZATION_FAILED,
@@ -148,9 +177,12 @@ pub unsafe fn dispatch<T>(
                 if consumed.get() {
                     result = after_waits(result);
                 }
-                if !handoff.get() {
+                if !handoff.get() && result != Status::ERROR_DEVICE_LOST {
                     // SAFETY: the transport did not take the application fence.
-                    unsafe { signal(lower, queue, fences(info).first().copied()) };
+                    let sent = unsafe { signal(lower, queue, fences(info).first().copied()) };
+                    if sent == Status::ERROR_DEVICE_LOST {
+                        result = sent;
+                    }
                 }
                 if !info.p_results.is_null() {
                     // SAFETY: the caller provided one writable result.
@@ -162,10 +194,14 @@ pub unsafe fn dispatch<T>(
     })
 }
 
-unsafe fn signal(lower: &Lower, queue: vk::Queue, fence: Option<vk::Fence>) {
+unsafe fn signal(lower: &Lower, queue: vk::Queue, fence: Option<vk::Fence>) -> Status {
     if let Some(fence) = fence.filter(|&f| f != vk::Fence::null()) {
         // SAFETY: the owner did not forward the fence. Submit no waits or commands.
-        let _ = unsafe { (lower.submit)(queue, 0, ptr::null(), fence) };
+        crate::transport::retry_allocation(|| unsafe {
+            (lower.submit)(queue, 0, ptr::null(), fence)
+        })
+    } else {
+        Status::SUCCESS
     }
 }
 

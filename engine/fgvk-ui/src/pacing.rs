@@ -163,12 +163,56 @@ impl Raw {
         Some(())
     }
 
+    // Choose the busiest swapchain in an overlap, with a stable tie break.
+    // Retain separate runs across recreations. Use source time for the spans
+    // so late presentation feedback cannot join consecutive swapchains.
+    fn select_contexts(&mut self) {
+        let mut spans = HashMap::new();
+        let mut observe = |context: u64, at: u64| {
+            let (start, end, count) = spans.entry(context).or_insert((at, at, 0usize));
+            *start = at.min(*start);
+            *end = at.max(*end);
+            *count += 1;
+        };
+        for (&(context, _), &at) in &self.sources {
+            observe(context, at);
+        }
+        for (&(context, _), output) in &self.outputs {
+            if output.entered == 0 {
+                observe(context, output.started);
+            }
+        }
+        if spans.len() < 2 {
+            return;
+        }
+        let mut ranked: Vec<_> = spans.into_iter().collect();
+        ranked
+            .sort_unstable_by_key(|&(context, (_, _, count))| (std::cmp::Reverse(count), context));
+        let mut selected = BTreeSet::new();
+        let mut ranges = std::collections::BTreeMap::new();
+        for (context, (start, end, _)) in ranked {
+            if ranges
+                .range(..=end)
+                .next_back()
+                .is_some_and(|(_, &last)| last >= start)
+            {
+                continue;
+            }
+            ranges.insert(start, end);
+            selected.insert(context);
+        }
+        self.sources
+            .retain(|(context, _), _| selected.contains(context));
+        self.outputs
+            .retain(|(context, _), _| selected.contains(context));
+    }
+
     fn finish(mut self) -> Option<Log> {
         self.simulations.sort_unstable();
         self.sleeps.sort_unstable();
         let mut log = Log {
             dropped: self.dropped,
-            reflex: self.reflex,
+            reflex: std::mem::take(&mut self.reflex),
             ..Log::default()
         };
         let mut simulations: HashMap<Marker, Vec<u64>> = HashMap::new();
@@ -192,6 +236,7 @@ impl Raw {
                     .or_insert(output.entered);
             }
         }
+        self.select_contexts();
         let mut sources: Vec<_> = self.sources.into_iter().collect();
         sources.sort_unstable_by_key(|&(key, _)| key);
         let mut starts = HashMap::new();
@@ -239,15 +284,19 @@ impl Raw {
                     screen = Screen::default();
                     continue;
                 };
+                if answer.is_some_and(|(_, clock, _)| clock != MONOTONIC) {
+                    screen = Screen::default();
+                    continue;
+                }
                 let generated = output.modes.generated;
                 screen.broken |= output.modes.skipped.is_some_and(|n| n > 0);
                 screen.next(&mut log, ordinal, generated, answer.map(|(at, ..)| at));
-                let Some((at, clock, flags)) = answer else {
+                let Some((at, _, flags)) = answer else {
                     log.lost.push(output.started);
                     continue;
                 };
                 log.shown.push((at, flags));
-                if clock != MONOTONIC || output.entered == 0 || at <= output.entered {
+                if output.entered == 0 || at <= output.entered {
                     continue;
                 }
                 let simulation = starts
@@ -392,7 +441,7 @@ impl Log {
             self.outputs.last().map(|&(at, _)| at),
             self.shown.last().map(|&(at, _)| at),
         ];
-        self.length = ends.into_iter().flatten().max()? + 1;
+        self.length = ends.into_iter().flatten().max()?.saturating_add(1);
         Some(self)
     }
 
@@ -782,6 +831,33 @@ pub(crate) mod tests {
         assert!(!log.has(Timing::Spacing));
         assert_eq!(log.timing(Timing::GapChange, &full).len(), 2);
         assert_eq!(log.period(&full).skipped, Some(3));
+    }
+
+    #[test]
+    fn unsupported_screen_clock_does_not_change_the_chart_or_count_as_lost() {
+        let text = format!("{HEADER}context=1 source=1 ordinal=1 event=output entered_ns=20 started_ns=30 feedback=1\n{HEADER}context=1 ordinal=1 event=presented clock_id=0 presented_ns=1790000001000000000");
+        let log = log(&text);
+        assert_eq!(log.length, 11);
+        assert_eq!(log.game, [0]);
+        assert!(log.shown.is_empty() && log.lost.is_empty());
+        assert_eq!(log.outputs.len(), 1);
+    }
+
+    #[test]
+    fn simultaneous_swapchains_do_not_double_fps_and_recreations_survive() {
+        let mut text = String::new();
+        for (context, offset, count) in [(1, MS, 59), (2, 0, 60), (3, SECOND, 60)] {
+            for n in 1..=count {
+                let at = offset + n * SECOND / 60;
+                let _ = writeln!(text, "{HEADER}context={context} source={n} ordinal={n} event=output entered_ns={at} started_ns={at} feedback=1");
+                let _ = writeln!(text, "{HEADER}context={context} ordinal={n} event=presented clock_id=1 presented_ns={at}");
+            }
+        }
+        let log = log(&text);
+        assert_eq!(log.game.len(), 120);
+        assert_eq!(log.outputs.len(), 120);
+        assert_eq!(log.shown.len(), 120);
+        assert_eq!(value(&log, 0..log.length, "Game FPS"), "60.00");
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub(super) struct Slots {
     times: [Instant; MAX],
     interval: Duration,
     compressed: bool,
+    refresh_paced: bool,
     previous_slot: Option<Instant>,
     held: bool,
     /// No output is due later, if it keeps a distance to the one before.
@@ -119,6 +120,7 @@ impl Slots {
             times,
             interval,
             compressed,
+            refresh_paced: false,
             previous_slot: None,
             held: false,
             limit: None,
@@ -137,11 +139,19 @@ impl Slots {
             times,
             interval: Duration::ZERO,
             compressed: false,
+            refresh_paced: false,
             previous_slot: None,
             held: false,
             limit: None,
             ready: times[0],
             later: (0, 0),
+        }
+    }
+
+    pub(super) fn fifo(times: [Instant; MAX]) -> Self {
+        Self {
+            refresh_paced: true,
+            ..Self::exact(times)
         }
     }
 
@@ -200,7 +210,7 @@ impl Slots {
     pub(super) fn target(&mut self, index: usize, previous: Option<Instant>) -> Instant {
         let mut at = self.times[index];
         let left = previous;
-        let previous = previous.filter(|_| index > 0);
+        let previous = previous.filter(|_| index > 0 && !self.refresh_paced);
         if let Some(last) = previous {
             if self.compressed {
                 at = at.max(last + self.interval / 4);
@@ -247,6 +257,19 @@ mod proofs {
 
     fn any_moment() -> Instant {
         origin() + any_length()
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(kissat)]
+    fn full_fifo_keeps_the_planned_refresh() {
+        let i: usize = kani::any();
+        kani::assume(i >= 1 && i < MAX);
+        let next = any_moment();
+        let mut slots = Slots::fifo([origin(); MAX]);
+        slots.times[i] = next;
+        slots.previous_slot = Some(any_moment());
+        assert!(slots.target(i, Some(any_moment())) == next);
     }
 
     /// Begin a fixed batch with a first image ready within one interval
@@ -304,6 +327,7 @@ mod proofs {
             times: [origin(); MAX],
             interval,
             compressed,
+            refresh_paced: false,
             previous_slot: None,
             held: false,
             limit: None,
@@ -359,6 +383,7 @@ mod proofs {
             times: [origin(); MAX],
             interval: any_length(),
             compressed: kani::any(),
+            refresh_paced: false,
             previous_slot: None,
             held: kani::any(),
             limit: kani::any::<bool>().then(any_moment),

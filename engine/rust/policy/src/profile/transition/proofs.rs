@@ -103,8 +103,9 @@ fn enough(r: &Runtime<'_, u8>) {
 
 /// An edit takes effect at once or waits in the candidate. None is lost, and
 /// none asks the running generator for more images than it has.
+/// Comparing startup settings includes a byte comparison of the tuning array.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(65)]
 #[kani::solver(kissat)]
 fn an_edit_is_applied_or_waits() {
     let mut runtime = any_runtime();
@@ -119,6 +120,10 @@ fn an_edit_is_applied_or_waits() {
     assert!(applied.startup == startup);
     assert!(applied.enabled == next.enabled && applied.base_fps_cap == next.base_fps_cap);
     assert!(applied.resources.model() == old.model());
+    if (old.target == 0) != (next.resources.target == 0) {
+        assert!(applied.resources.target == old.target);
+        assert!(applied.resources.multiplier == old.multiplier);
+    }
     // More than the generator has only stays from a time without generation.
     let more = applied.demand() > runtime.capacity;
     assert!(!more || applied.resources.multiplier == old.multiplier);
@@ -140,7 +145,7 @@ fn an_edit_is_applied_or_waits() {
 
 /// A replacement arrives whole, and only once the old generator is idle.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(65)]
 #[kani::solver(kissat)]
 fn a_replacement_arrives_whole() {
     let mut runtime = any_runtime();

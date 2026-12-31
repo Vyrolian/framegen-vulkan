@@ -30,6 +30,59 @@ const CAPACITY: usize = 4;
 const SETS: usize = 3;
 
 static DEVICE_PROC: OnceLock<vk::PFN_vkGetDeviceProcAddr> = OnceLock::new();
+
+// For the offscreen HDR case only, stand in for WSI at the final barrier.
+// The booked image is a plain image, so it must stay in GENERAL for readback.
+static PIPELINE: OnceLock<vk::PFN_vkCmdPipelineBarrier> = OnceLock::new();
+static SCREEN: OnceLock<vk::Image> = OnceLock::new();
+static PRESENTS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn offscreen_barrier(
+    buffer: vk::CommandBuffer,
+    src: Stage,
+    dst: Stage,
+    flags: vk::DependencyFlags,
+    nm: u32,
+    memory: *const vk::MemoryBarrier<'_>,
+    nb: u32,
+    buffers: *const vk::BufferMemoryBarrier<'_>,
+    ni: u32,
+    images: *const vk::ImageMemoryBarrier<'_>,
+) {
+    let adjusted;
+    // SAFETY: the provider supplies one live barrier for the final transition.
+    let out = if ni == 1
+        && unsafe {
+            (*images).new_layout == Layout::PRESENT_SRC_KHR
+                && Some(&(*images).image) == SCREEN.get()
+        } {
+        PRESENTS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the single copy lives through the synchronous driver call.
+        adjusted = unsafe { *images }.new_layout(Layout::GENERAL);
+        &adjusted
+    } else {
+        images
+    };
+    // SAFETY: the original arguments and the optional replacement are live.
+    unsafe { PIPELINE.get().unwrap()(buffer, src, dst, flags, nm, memory, nb, buffers, ni, out) }
+}
+
+unsafe extern "system" fn offscreen_proc(
+    device: vk::Device,
+    name: *const c_char,
+) -> vk::PFN_vkVoidFunction {
+    // SAFETY: the exact command name determines the function type.
+    unsafe {
+        if CStr::from_ptr(name) == c"vkCmdPipelineBarrier" {
+            Some(mem::transmute::<
+                vk::PFN_vkCmdPipelineBarrier,
+                unsafe extern "system" fn(),
+            >(offscreen_barrier))
+        } else {
+            (DEVICE_PROC.get()?)(device, name)
+        }
+    }
+}
 static INJECTED: AtomicUsize = AtomicUsize::new(0);
 
 fn color(encoding: Encoding, i: usize) -> [f32; 4] {
@@ -263,6 +316,7 @@ struct Exchange<'a> {
     encoding: Encoding,
     bytes: usize,
     lossless: Option<Lossless>,
+    packed: Option<Vec<u8>>,
 }
 
 fn allocate(
@@ -454,6 +508,23 @@ impl Exchange<'_> {
         self.complete(release);
         // SAFETY: no further GPU writes until after this check returns.
         let bytes = unsafe { slice::from_raw_parts(self.mapped, images.len() * self.bytes) };
+        if let Some(pixels) = &mut self.packed {
+            // Compare all pixels across paths, and also reject a common
+            // all-black, mispacked or stale frame on this flat-color input.
+            for frame in bytes.chunks_exact(self.bytes) {
+                let center = 4 * (PIXELS / 2 + WIDTH / 2);
+                let word = u32::from_le_bytes(frame[center..center + 4].try_into().unwrap());
+                for (channel, &expected) in rgba[..3].iter().enumerate() {
+                    let value = ((word >> (10 * channel)) & 1023) as f32 / 1023.;
+                    assert!(
+                        (value - expected).abs() < 0.02,
+                        "release {release} channel {channel}: {value} vs {expected}"
+                    );
+                }
+            }
+            pixels.extend_from_slice(bytes);
+            return;
+        }
         if self.encoding == Encoding::Sdr8 {
             let expected = rgba.map(|v| (v * 255.0).round() as u8);
             let pixels = bytes.as_chunks::<4>().0;
@@ -496,8 +567,10 @@ fn main() -> Result<(), Status> {
     let case = case.to_str().expect("probe case");
     let file = args.next();
     let algorithm = match (case, file.as_deref()) {
-        ("lossless" | "lossless-fp16", Some(path)) => Algorithm::Lossless(Path::new(path)),
-        ("lossless" | "lossless-fp16", None) | (_, Some(_)) => {
+        ("lossless" | "lossless-fp16" | "lossless-hdr10", Some(path)) => {
+            Algorithm::Lossless(Path::new(path))
+        }
+        ("lossless" | "lossless-fp16" | "lossless-hdr10", None) | (_, Some(_)) => {
             return Err(Status::ERROR_INITIALIZATION_FAILED)
         }
         _ => Algorithm::OpticalFlow {
@@ -508,14 +581,22 @@ fn main() -> Result<(), Status> {
         "sdr" | "sdr-fp16" | "lossless" | "lossless-fp16" => Encoding::Sdr8,
         "sdr-high" => Encoding::SdrHighPrecision,
         "scrgb" => Encoding::ScRgbLinear,
-        "hdr10" => Encoding::Hdr10Pq,
+        "hdr10" | "lossless-hdr10" => Encoding::Hdr10Pq,
         _ => return Err(Status::ERROR_INITIALIZATION_FAILED),
     };
     let fp16 = matches!(case, "sdr-fp16" | "lossless-fp16");
+    let packed = case == "lossless-hdr10";
+    let format = |usage| {
+        if packed && usage == Usage::TRANSFER_SRC {
+            vk::Format::A2B10G10R10_UNORM_PACK32
+        } else {
+            encoding.format()
+        }
+    };
     let options = Options {
         encoding,
         packed_sources: None,
-        packed_output: false,
+        packed_output: packed,
         shader_float16: fp16,
         allow_fp16: fp16,
         algorithm,
@@ -561,7 +642,7 @@ fn main() -> Result<(), Status> {
         for transfer in [Usage::TRANSFER_SRC, Usage::TRANSFER_DST] {
             let limits = instance.get_physical_device_image_format_properties(
                 physical,
-                encoding.format(),
+                format(transfer),
                 vk::ImageType::TYPE_2D,
                 vk::ImageTiling::OPTIMAL,
                 transfer | Usage::SAMPLED | Usage::STORAGE,
@@ -610,7 +691,12 @@ fn main() -> Result<(), Status> {
             &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
             None,
         )?;
-        let bytes = PIXELS * if encoding == Encoding::Sdr8 { 4 } else { 8 };
+        let bytes = PIXELS
+            * if packed || encoding == Encoding::Sdr8 {
+                4
+            } else {
+                8
+            };
         let size = (CAPACITY * bytes) as u64;
         let buffer = device.create_buffer(
             &vk::BufferCreateInfo::default()
@@ -629,7 +715,9 @@ fn main() -> Result<(), Status> {
             .map_memory(readback, 0, size, vk::MemoryMapFlags::empty())?
             .cast();
         let mut exchange = Exchange {
-            lossless: matches!(algorithm, Algorithm::Lossless(_)).then(Lossless::default),
+            lossless: (matches!(algorithm, Algorithm::Lossless(_)) && !packed)
+                .then(Lossless::default),
+            packed: packed.then(Vec::new),
             device: &device,
             queue,
             pool,
@@ -644,7 +732,7 @@ fn main() -> Result<(), Status> {
         let mut image = |usage| {
             let info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(encoding.format())
+                .format(format(usage))
                 .extent(EXTENT)
                 .mip_levels(1)
                 .array_layers(1)
@@ -708,46 +796,110 @@ fn main() -> Result<(), Status> {
             ));
             println!("framegen-vulkan: missing DLL rejected");
         }
-        let run = |exchange: &mut Exchange<'_>, attach: &Attach| -> Result<usize, Status> {
-            let mut context = backend::attach(attach, options)?;
-            let mut outputs = 0;
-            for (i, count) in [1, 2, 3, 4, 4, 4].into_iter().enumerate() {
-                let color = color(encoding, i);
-                let set = i % SETS;
-                for generation in [false, true] {
-                    let (index, value) = context.source().unwrap();
-                    let sources = if value == 1 {
-                        &attach.sources[..]
-                    } else {
-                        &attach.sources[index..=index]
-                    };
-                    exchange.upload(sources, value, color);
-                    let plan = Plan::fixed(if generation { count } else { 0 }).unwrap();
-                    let release = context.schedule(queue, plan, set as u32)?;
-                    exchange.complete(release);
-                    assert!(context.ready()?);
-                    if generation {
-                        let start = set * CAPACITY;
-                        exchange.check(&attach.destinations[start..start + count], release, color);
-                        outputs += count;
+        let screen = packed.then(|| image(Usage::TRANSFER_SRC));
+        if let Some(screen) = screen {
+            SCREEN.set(screen).unwrap();
+            PIPELINE.set(device.fp_v1_0().cmd_pipeline_barrier).unwrap();
+            attach.device_proc = offscreen_proc;
+        }
+        let run =
+            |exchange: &mut Exchange<'_>, attach: &Attach, book: bool| -> Result<usize, Status> {
+                let mut context = backend::attach_direct(attach, options, screen.as_slice())?;
+                assert_eq!(context.supports_direct(), packed);
+                let binaries = vk::SemaphoreCreateInfo::default();
+                let first = if book {
+                    Some(backend::DirectOutput {
+                        index: 0,
+                        acquire: device.create_semaphore(&binaries, None)?,
+                        signal: device.create_semaphore(&binaries, None)?,
+                    })
+                } else {
+                    None
+                };
+                let mut outputs = 0;
+                for (i, count) in [1, 2, 3, 4, 4, 4].into_iter().enumerate() {
+                    let color = color(encoding, i);
+                    let set = i % SETS;
+                    for generation in [false, true] {
+                        let (index, value) = context.source().unwrap();
+                        let sources = if value == 1 {
+                            &attach.sources[..]
+                        } else {
+                            &attach.sources[index..=index]
+                        };
+                        exchange.upload(sources, value, color);
+                        let plan = Plan::fixed(if generation { count } else { 0 }).unwrap();
+                        // Alternate booked G1 with an unavailable image on the
+                        // same context, including batches with later outputs.
+                        let booked = first.filter(|_| generation && i % 2 == 0);
+                        if let Some(target) = booked {
+                            let signal = [target.acquire];
+                            let submit = vk::SubmitInfo::default().signal_semaphores(&signal);
+                            device.queue_submit(queue, &[submit], vk::Fence::null())?;
+                        }
+                        let release =
+                            context.schedule_direct(queue, plan, set as u32, booked, None, None)?;
+                        if let Some(target) = booked {
+                            let wait = [target.signal];
+                            let submit = vk::SubmitInfo::default()
+                                .wait_semaphores(&wait)
+                                .wait_dst_stage_mask(&[Stage::ALL_COMMANDS]);
+                            device.queue_submit(queue, &[submit], vk::Fence::null())?;
+                        }
+                        exchange.complete(release);
+                        assert!(context.ready()?);
+                        if generation {
+                            let start = set * CAPACITY;
+                            let mut outputs_in_set =
+                                attach.destinations[start..start + count].to_vec();
+                            if booked.is_some() {
+                                outputs_in_set[0] = screen.unwrap();
+                            }
+                            exchange.check(&outputs_in_set, release, color);
+                            outputs += count;
+                        }
+                    }
+                    if i == 2 {
+                        let (index, value) = context.source().unwrap();
+                        exchange.upload(&attach.sources[index..=index], value, color);
+                        assert_eq!(
+                            context.schedule(queue, Plan::fixed(1).unwrap(), SETS as u32),
+                            Err(Status::ERROR_INITIALIZATION_FAILED)
+                        );
+                        assert_eq!(context.abandon()?, value);
+                        exchange.complete(value);
                     }
                 }
-                if i == 2 {
-                    let (index, value) = context.source().unwrap();
-                    exchange.upload(&attach.sources[index..=index], value, color);
-                    assert_eq!(
-                        context.schedule(queue, Plan::fixed(1).unwrap(), SETS as u32),
-                        Err(Status::ERROR_INITIALIZATION_FAILED)
-                    );
-                    assert_eq!(context.abandon()?, value);
-                    exchange.complete(value);
+                assert_eq!(context.source().unwrap(), (1, 38));
+                context.close();
+                if let Some(target) = first {
+                    device.destroy_semaphore(target.acquire, None);
+                    device.destroy_semaphore(target.signal, None);
                 }
-            }
-            assert_eq!(context.source().unwrap(), (1, 38));
-            context.close();
-            Ok(outputs)
-        };
-        let mut outputs = run(&mut exchange, &attach)?;
+                Ok(outputs)
+            };
+        let mut outputs = run(&mut exchange, &attach, false)?;
+        if packed {
+            let reference = std::mem::take(exchange.packed.as_mut().unwrap());
+            assert_eq!(reference.len(), outputs * bytes);
+            device.destroy_semaphore(exchange.timeline, None);
+            attach.timeline = device.create_semaphore(
+                &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
+                None,
+            )?;
+            exchange.timeline = attach.timeline;
+            let repeated = run(&mut exchange, &attach, true)?;
+            assert_eq!(repeated, outputs);
+            let actual = exchange.packed.as_ref().unwrap();
+            assert_eq!(actual.len(), reference.len());
+            assert_eq!(
+                actual.iter().zip(reference).position(|(&a, b)| a != b),
+                None,
+                "direct versus private HDR10 byte mismatch"
+            );
+            assert!(PRESENTS.load(Ordering::Relaxed) > 0);
+            outputs += repeated;
+        }
         if let Some(stats) = &mut exchange.lossless {
             assert_eq!(stats.reference.len(), outputs * PIXELS);
             println!(
@@ -765,7 +917,7 @@ fn main() -> Result<(), Status> {
                 None,
             )?;
             exchange.timeline = attach.timeline;
-            let repeated = run(&mut exchange, &attach)?;
+            let repeated = run(&mut exchange, &attach, false)?;
             let stats = exchange.lossless.as_ref().unwrap();
             assert_eq!(repeated, outputs);
             assert_eq!(stats.replay, Some(stats.reference.len()));

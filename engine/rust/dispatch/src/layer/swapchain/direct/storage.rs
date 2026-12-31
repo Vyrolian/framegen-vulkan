@@ -9,6 +9,33 @@ use super::{
 use crate::handles::Handles;
 use std::ptr;
 
+// Only application-visible images can also be accessed by an upload queue.
+// The private output images retain the narrower sharing list for their route.
+fn source_families(route: Option<&[u32]>, application: &[u32]) -> Result<Option<Vec<u32>>> {
+    let Some(route) = route else {
+        return Ok(None);
+    };
+    let mut families = Vec::new();
+    families
+        .try_reserve_exact(route.len() + application.len())
+        .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY)?;
+    families.extend_from_slice(route);
+    for &family in application {
+        if !families.contains(&family) {
+            families.push(family);
+        }
+    }
+    Ok(Some(families))
+}
+
+#[test]
+fn game_can_upload_on_a_family_outside_the_worker_route() {
+    let game = [0, 1, 0, 1];
+    let families = source_families(Some(&[0, 2, 4]), &game).unwrap();
+    assert_eq!(families.unwrap(), [0, 2, 4, 1]);
+    assert_eq!(source_families(None, &game).unwrap(), None);
+}
+
 /// One plain picture that all of these queue families use.
 pub(super) fn image(
     format: vk::Format,
@@ -334,7 +361,8 @@ impl Storage {
         let formats = unsafe { support::view_formats(app) };
         let flags = support::image_flags(app);
         let mut list = vk::ImageFormatListCreateInfo::default().view_formats(formats);
-        let desc = image(app.image_format, app.image_extent, factory.split())
+        let families = source_families(factory.split(), &factory.application_families)?;
+        let desc = image(app.image_format, app.image_extent, families.as_deref())
             .flags(flags)
             .usage(app.image_usage | vk::ImageUsageFlags::TRANSFER_SRC);
         let desc = if flags.is_empty() {

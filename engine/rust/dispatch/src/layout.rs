@@ -22,10 +22,16 @@ const INLINE: usize = 8;
 #[derive(Default)]
 pub struct Layouts {
     active: AtomicBool,
-    images: RwLock<HashMap<vk::Image, vk::ImageUsageFlags>>,
+    images: RwLock<HashMap<vk::Image, Image>>,
     errors: Mutex<HashMap<vk::CommandBuffer, Status>>,
     pending: AtomicBool,
     lost: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+struct Image {
+    usage: vk::ImageUsageFlags,
+    concurrent: bool,
 }
 
 /// Owns the registration only. Drop before freeing the backing images.
@@ -48,7 +54,17 @@ impl Drop for Registration {
 trait Barrier: Copy {
     fn image(&self) -> vk::Image;
     fn present(&self) -> bool;
-    fn adjust(&mut self);
+    fn indices(&self) -> Option<(u32, u32)> {
+        None
+    }
+    fn adjust(&mut self, transfer: Option<Side>);
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Local,
+    Release,
+    Acquire,
 }
 
 fn substitute(layout: Layout) -> Layout {
@@ -60,7 +76,7 @@ fn substitute(layout: Layout) -> Layout {
 }
 
 macro_rules! barrier {
-    ($kind:ident) => {
+    ($kind:ident $(, $src:ident, $dst:ident $(, $src_stage:ident, $dst_stage:ident)?)?) => {
         impl Barrier for vk::$kind<'_> {
             fn image(&self) -> vk::Image {
                 self.image
@@ -69,15 +85,51 @@ macro_rules! barrier {
                 self.old_layout == Layout::PRESENT_SRC_KHR
                     || self.new_layout == Layout::PRESENT_SRC_KHR
             }
-            fn adjust(&mut self) {
+            $(
+                fn indices(&self) -> Option<(u32, u32)> {
+                    let pair = (self.$src, self.$dst);
+                    (pair != (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)).then_some(pair)
+                }
+            )?
+            fn adjust(&mut self, _transfer: Option<Side>) {
+                $(
+                    if let Some(side) = _transfer {
+                        // A paired exclusive transfer specifies the transition
+                        // twice. Execute it once on the releasing queue.
+                        match side {
+                            Side::Release => {
+                                self.dst_access_mask = Default::default();
+                                $(self.$dst_stage = Default::default();)?
+                            }
+                            Side::Acquire => {
+                                self.old_layout = self.new_layout;
+                                self.src_access_mask = Default::default();
+                                $(self.$src_stage = Default::default();)?
+                            }
+                            Side::Local => {}
+                        }
+                        self.$src = vk::QUEUE_FAMILY_IGNORED;
+                        self.$dst = vk::QUEUE_FAMILY_IGNORED;
+                    }
+                )?
                 self.old_layout = substitute(self.old_layout);
                 self.new_layout = substitute(self.new_layout);
             }
         }
     };
 }
-barrier!(ImageMemoryBarrier);
-barrier!(ImageMemoryBarrier2);
+barrier!(
+    ImageMemoryBarrier,
+    src_queue_family_index,
+    dst_queue_family_index
+);
+barrier!(
+    ImageMemoryBarrier2,
+    src_queue_family_index,
+    dst_queue_family_index,
+    src_stage_mask,
+    dst_stage_mask
+);
 barrier!(HostImageLayoutTransitionInfoEXT);
 
 fn copy<T: Copy>(input: &[T]) -> Result<Vec<T>, Status> {
@@ -101,17 +153,18 @@ impl Layouts {
             .read()
             .map_err(|_| Status::ERROR_UNKNOWN)?
             .get(&image)
-            .copied())
+            .map(|image| image.usage))
     }
 
     pub fn track(self: &Arc<Self>, handles: &[vk::Image]) -> Result<Registration, Status> {
-        self.track_with_usage(handles, vk::ImageUsageFlags::empty())
+        self.track_with_usage(handles, vk::ImageUsageFlags::empty(), false)
     }
 
     pub(crate) fn track_with_usage(
         self: &Arc<Self>,
         handles: &[vk::Image],
         usage: vk::ImageUsageFlags,
+        concurrent: bool,
     ) -> Result<Registration, Status> {
         if handles.is_empty() || handles.len() > 8 {
             return Err(INVALID);
@@ -124,7 +177,11 @@ impl Layouts {
         }
         let owned = copy(handles)?;
         images.try_reserve(handles.len()).map_err(|_| OOM)?;
-        images.extend(handles.iter().map(|&image| (image, usage)));
+        images.extend(
+            handles
+                .iter()
+                .map(|&image| (image, Image { usage, concurrent })),
+        );
         self.active.store(true, Release);
         Ok(Registration {
             owner: self.clone(),
@@ -135,16 +192,24 @@ impl Layouts {
     fn translated<B: Barrier, R>(
         &self,
         input: &[B],
+        family: &impl Fn() -> Option<u32>,
         call: impl FnOnce(&[B]) -> R,
     ) -> Result<R, Status> {
         if !self.active.load(Acquire) {
             return Ok(call(input));
         }
-        let Some(start) = input.iter().position(Barrier::present) else {
+        let Some(start) = input
+            .iter()
+            .position(|b| b.present() || b.indices().is_some())
+        else {
             return Ok(call(input));
         };
         let images = self.images.read().map_err(|_| Status::ERROR_UNKNOWN)?;
-        let needs = |b: &B| b.present() && images.contains_key(&b.image());
+        let needs = |b: &B| {
+            images
+                .get(&b.image())
+                .is_some_and(|image| b.present() || (image.concurrent && b.indices().is_some()))
+        };
         let Some(first) = input[start..].iter().position(needs) else {
             drop(images);
             return Ok(call(input));
@@ -160,11 +225,20 @@ impl Layouts {
             &mut spill[..]
         };
         let first = start + first;
-        adjusted[first].adjust();
-        for barrier in &mut adjusted[first + 1..] {
-            if needs(barrier) {
-                barrier.adjust();
-            }
+        for barrier in adjusted[first..].iter_mut().filter(|b| needs(b)) {
+            let indices = barrier
+                .indices()
+                .filter(|_| images[&barrier.image()].concurrent);
+            let side = match indices {
+                None => None,
+                Some((src, dst)) if src == dst => Some(Side::Local),
+                Some((src, dst)) => match family() {
+                    Some(f) if f == src => Some(Side::Release),
+                    Some(f) if f == dst => Some(Side::Acquire),
+                    _ => return Err(INVALID),
+                },
+            };
+            barrier.adjust(side);
         }
         drop(images);
         Ok(call(adjusted))
@@ -175,7 +249,16 @@ impl Layouts {
         input: &[vk::ImageMemoryBarrier<'a>],
         call: impl FnOnce(&[vk::ImageMemoryBarrier<'a>]) -> R,
     ) -> Result<R, Status> {
-        self.translated(input, call)
+        self.barriers_for(input, || None, call)
+    }
+
+    pub(crate) fn barriers_for<'a, R>(
+        &self,
+        input: &[vk::ImageMemoryBarrier<'a>],
+        family: impl Fn() -> Option<u32>,
+        call: impl FnOnce(&[vk::ImageMemoryBarrier<'a>]) -> R,
+    ) -> Result<R, Status> {
+        self.translated(input, &family, call)
     }
 
     pub fn transitions<'a>(
@@ -183,7 +266,7 @@ impl Layouts {
         input: &[vk::HostImageLayoutTransitionInfoEXT<'a>],
         call: impl FnOnce(&[vk::HostImageLayoutTransitionInfoEXT<'a>]) -> Status,
     ) -> Status {
-        self.translated(input, call).unwrap_or_else(|e| e)
+        self.translated(input, &|| None, call).unwrap_or_else(|e| e)
     }
 
     /// # Safety
@@ -192,6 +275,16 @@ impl Layouts {
     pub unsafe fn dependencies<'a, R>(
         &self,
         input: &[vk::DependencyInfo<'a>],
+        call: impl FnOnce(&[vk::DependencyInfo<'_>]) -> R,
+    ) -> Result<R, Status> {
+        // SAFETY: same arrays and lifetime as the caller.
+        unsafe { self.dependencies_for(input, || None, call) }
+    }
+
+    pub(crate) unsafe fn dependencies_for<'a, R>(
+        &self,
+        input: &[vk::DependencyInfo<'a>],
+        family: impl Fn() -> Option<u32>,
         call: impl FnOnce(&[vk::DependencyInfo<'_>]) -> R,
     ) -> Result<R, Status> {
         if !self.active.load(Acquire) {
@@ -214,7 +307,7 @@ impl Layouts {
                 )
             };
             if input.len() == 1 {
-                return self.translated(images, |changed| {
+                return self.translated(images, &family, |changed| {
                     if changed.as_ptr() == images.as_ptr() {
                         call(input)
                     } else {
@@ -222,7 +315,7 @@ impl Layouts {
                     }
                 });
             }
-            self.translated(images, |changed| -> Result<(), Status> {
+            self.translated(images, &family, |changed| -> Result<(), Status> {
                 if changed.as_ptr() != images.as_ptr() {
                     if adjusted.is_empty() {
                         adjusted = copy(input)?;
@@ -269,5 +362,86 @@ impl Layouts {
             return lower;
         }
         error.unwrap_or(lower)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    #[test]
+    fn legacy_barriers_for_concurrent_sources_have_no_local_ownership_indices() {
+        let layouts = Arc::new(Layouts::default());
+        let image = vk::Image::from_raw(1);
+        let _registration = layouts
+            .track_with_usage(&[image], vk::ImageUsageFlags::TRANSFER_DST, true)
+            .unwrap();
+        let dst = Layout::TRANSFER_DST_OPTIMAL;
+        let release = vk::ImageMemoryBarrier::default()
+            .image(image)
+            .old_layout(dst)
+            .new_layout(Layout::PRESENT_SRC_KHR)
+            .src_queue_family_index(1)
+            .dst_queue_family_index(0)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ);
+        let local = release.new_layout(dst).src_queue_family_index(0);
+        let other = release.image(vk::Image::from_raw(2));
+        for family in [0, 1] {
+            layouts
+                .barriers_for(
+                    &[local, release, other],
+                    || Some(family),
+                    |out| {
+                        for b in &out[..2] {
+                            assert_eq!(b.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+                            assert_eq!(b.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+                        }
+                        assert_eq!(
+                            out[1].old_layout,
+                            if family == 1 { dst } else { Layout::GENERAL }
+                        );
+                        assert_eq!(out[1].new_layout, Layout::GENERAL);
+                        assert_eq!(out[1].src_access_mask.is_empty(), family == 0);
+                        assert_eq!(out[1].dst_access_mask.is_empty(), family == 1);
+                        assert_eq!(out[2].old_layout, dst);
+                        assert_eq!(out[2].new_layout, Layout::PRESENT_SRC_KHR);
+                        assert_eq!(out[2].src_queue_family_index, 1);
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            layouts.barriers(&[release], |_| unreachable!()),
+            Err(INVALID)
+        );
+    }
+
+    #[test]
+    fn synchronization2_executes_a_paired_layout_transition_only_once() {
+        let layouts = Arc::new(Layouts::default());
+        let image = vk::Image::from_raw(1);
+        let _registration = layouts
+            .track_with_usage(&[image], vk::ImageUsageFlags::TRANSFER_DST, true)
+            .unwrap();
+        let barriers = [vk::ImageMemoryBarrier2::default()
+            .image(image)
+            .src_queue_family_index(1)
+            .dst_queue_family_index(0)
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .old_layout(Layout::TRANSFER_DST_OPTIMAL)
+            .new_layout(Layout::GENERAL)];
+        for family in [0, 1] {
+            layouts
+                .translated(&barriers, &|| Some(family), |out| {
+                    assert_eq!(out[0].old_layout == Layout::GENERAL, family == 0);
+                    assert_eq!(out[0].src_stage_mask.is_empty(), family == 0);
+                    assert_eq!(out[0].dst_stage_mask.is_empty(), family == 1);
+                    assert_eq!(out[0].dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+                })
+                .unwrap();
+        }
     }
 }
