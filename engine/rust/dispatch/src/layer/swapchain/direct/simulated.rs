@@ -153,7 +153,14 @@ unsafe fn array<'a, T>(first: *const T, count: u32) -> &'a [T] {
     unsafe { slice::from_raw_parts(first, count as usize) }
 }
 
-/// For every command that creates one object and takes a description.
+fn next_handle() -> u64 {
+    driver(|d| {
+        d.handles += 1;
+        d.handles
+    })
+}
+
+/// Non-dispatchable handles are 64 bits on both targets.
 unsafe extern "system" fn create(
     _: vk::Device,
     _: *const c_void,
@@ -161,12 +168,7 @@ unsafe extern "system" fn create(
     out: *mut u64,
 ) -> Status {
     // SAFETY: all these commands have this shape and one output handle.
-    unsafe {
-        out.write(driver(|d| {
-            d.handles += 1;
-            d.handles
-        }))
-    };
+    unsafe { out.write(next_handle()) };
     Status::SUCCESS
 }
 
@@ -187,17 +189,20 @@ unsafe extern "system" fn create_semaphore(
 }
 
 unsafe extern "system" fn allocate(
-    device: vk::Device,
+    _: vk::Device,
     info: *const vk::CommandBufferAllocateInfo<'_>,
-    out: *mut u64,
+    out: *mut vk::CommandBuffer,
 ) -> Status {
-    // SAFETY: the caller has room for the count that it asks for.
+    // SAFETY: the caller supplies the requested number of pointer-sized handles.
     unsafe {
-        (0..(*info).command_buffer_count as usize)
-            .map(|i| create(device, ptr::null(), ptr::null(), out.add(i)))
-            .fold(Status::SUCCESS, |_, status| status)
+        for i in 0..(*info).command_buffer_count as usize {
+            out.add(i).write(vk::CommandBuffer::from_raw(next_handle()));
+        }
     }
+    Status::SUCCESS
 }
+
+const _: vk::PFN_vkAllocateCommandBuffers = allocate;
 
 unsafe extern "system" fn begin(
     _: vk::CommandBuffer,
