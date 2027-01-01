@@ -90,7 +90,7 @@ If the game sees a GPU the settings window cannot detect, enter the exact Vulkan
 
 **Separate presentation device** defaults to **Auto**. FGVK can use a second Vulkan device on the same GPU to keep unrelated game work from delaying the compositor. Auto and **On** currently try this on RADV with Compute output on Wayland, XWayland or Gamescope and Auto, Transfer or Compute copies. **Off** uses the game's device. Incompatible selections grey out the buttons and preserve the saved choice. Restart the game to apply changes. Live readings and Global settings show which device is running. The launch log says `separate presentation device active` when the second device is in use.
 
-**Overlap frame generation** lets the separate device start the next batch between two presentations. It can help a busy GPU keep up but can add latency in lighter scenes. It defaults to off.
+**Overlap frame generation** lets the separate device start the next batch between two presentations. It can help a busy GPU keep up but can add latency in lighter scenes. It defaults to on.
 
 **AMD Anti-Lag → Align game input with Target FPS** is on by default. In games that send matching Anti-Lag input and present markers, FGVK times the next input read against the output schedule. The game’s own Anti-Lag FPS limit still applies. Turning this setting off keeps the ordinary Anti-Lag wait and uses present times for Target FPS. **Optimize game waits** controls whether FGVK takes over the wait at all.
 

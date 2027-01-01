@@ -17,7 +17,7 @@ const BASE: Profile<'static> = Profile {
         compatibility: false,
         buffer_copy: None,
         isolate_output: true,
-        isolated_overlap: false,
+        isolated_overlap: true,
         anti_lag_target: true,
         tuning: fgvk_policy::tuning::Tuning::DEFAULT,
         copy_queue: CopyMode::Auto,

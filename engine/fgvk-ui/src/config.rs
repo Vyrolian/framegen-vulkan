@@ -905,7 +905,7 @@ fn read_advanced(table: &dyn TableLike) -> Advanced {
         isolated_overlap: table
             .get("isolated_overlap")
             .and_then(Item::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(true),
         anti_lag_target: table
             .get("anti_lag_target")
             .and_then(Item::as_bool)
@@ -1730,7 +1730,7 @@ name='Auto'
         config.set_copy_queue(b, CopyQueue::Transfer).unwrap();
         config.set_compatibility(b, true).unwrap();
         config.set_isolate_output(b, Some(false)).unwrap();
-        config.set_isolated_overlap(b, true).unwrap();
+        config.set_isolated_overlap(b, false).unwrap();
         config.set_anti_lag_target(b, false).unwrap();
         config
             .set_tuning(b, crate::tuning::Tuning::DEFAULT)
@@ -1750,8 +1750,8 @@ name='Auto'
         assert!(second.compatibility);
         assert_eq!(first.isolate_output, None);
         assert_eq!(second.isolate_output, Some(false));
-        assert!(first.anti_lag_target && !first.isolated_overlap);
-        assert!(!second.anti_lag_target && second.isolated_overlap);
+        assert!(first.anti_lag_target && first.isolated_overlap);
+        assert!(!second.anti_lag_target && !second.isolated_overlap);
         assert_eq!(second.copy_queue, CopyQueue::Transfer);
         assert_eq!(second.tuning, crate::tuning::Tuning::DEFAULT);
         assert_eq!(second.buffer_copy, Some(true));

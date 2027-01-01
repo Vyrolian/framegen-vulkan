@@ -155,7 +155,7 @@ impl Renderer {
             isolated_overlap: shared
                 .get("isolated_overlap")
                 .and_then(Item::as_bool)
-                .unwrap_or(false),
+                .unwrap_or(true),
             anti_lag_target: shared
                 .get("anti_lag_target")
                 .and_then(Item::as_bool)
@@ -333,7 +333,7 @@ impl Config {
                 compatibility: switch("FGVK_COMPATIBILITY", false),
                 buffer_copy: None,
                 isolate_output: true,
-                isolated_overlap: false,
+                isolated_overlap: true,
                 anti_lag_target: true,
                 tuning: Default::default(),
                 copy_queue: CopyMode::Auto.with_override(get("FGVK_COPY_QUEUE").as_deref()),
