@@ -74,7 +74,6 @@ fn label(rule: Rule, n: u8) -> String {
         return "Off".into();
     }
     match rule {
-        TotalTransfer | TotalCompute | TotalGraphics | TotalEncode if n == 0 => "Auto".into(),
         TotalTransfer | TotalCompute | TotalGraphics | TotalEncode | ReservedTransfer
         | ReservedCompute | ReservedGraphics | ReservedEncode => n.to_string(),
         IntervalSource => ["G1", "Real"][usize::from(n)].into(),
@@ -379,23 +378,18 @@ fn image_rules(encode: bool) -> &'static [Rule] {
 }
 
 fn image_input(ui: &mut Ui, rules: &mut Rules, rule: Rule) {
-    let (key, _, max, default) = rule.spec();
+    let (key, min, max, default) = rule.spec();
     let total = rule.display_total();
     let mut value = rules[rule];
     let id = ui.make_persistent_id(key);
     let mut text = ui
         .data_mut(|d| d.remove_temp::<String>(id))
-        .unwrap_or_else(|| {
-            if total && value == 0 {
-                String::new()
-            } else {
-                value.to_string()
-            }
-        });
+        .unwrap_or_else(|| value.to_string());
     let mut edit = egui::TextEdit::singleline(&mut text)
         .id(id)
-        .desired_width(42.)
-        .hint_text(if total { "Auto" } else { "3" })
+        .desired_width(50.)
+        .min_size(egui::vec2(50., 0.))
+        .hint_text(default.to_string())
         .show(ui);
     if edit.response.gained_focus() {
         edit.state
@@ -406,9 +400,7 @@ fn image_input(ui: &mut Ui, rules: &mut Rules, rule: Rule) {
     let parsed = if text.is_empty() {
         Some(default)
     } else {
-        text.parse::<u8>()
-            .ok()
-            .filter(|&n| n <= max && (!total || n >= 2))
+        text.parse::<u8>().ok().filter(|n| (min..=max).contains(n))
     };
     if edit.response.changed() {
         if let Some(n) = parsed {
@@ -427,7 +419,7 @@ fn image_input(ui: &mut Ui, rules: &mut Rules, rule: Rule) {
         }
     }
     edit.response.response.on_hover_text(if total {
-        "Requested display images, including reserved ones. Clear for Auto. The game and driver can require more."
+        "Requested display images, including reserved ones. The game and driver can require more."
     } else {
         "Images set aside for the first generated frame of each batch. Zero uses copies. Clear to restore 3."
     });
@@ -438,16 +430,16 @@ fn image_input(ui: &mut Ui, rules: &mut Rules, rule: Rule) {
 fn display_images(ui: &mut Ui, rules: &mut Rules, members: &[Rule]) {
     super::hint(
         ui,
-        "Type a total of 2–8, or clear it for Auto. Reserved images are included in the total.",
+        "Total includes reserved images. For example, 7 total with 3 reserved leaves 4 for other frames.",
     );
     super::hint(
         ui,
-        "Reserve 0–6 for generated frames. Direct uses 3 by default. The driver may allow fewer.",
+        "Choose 2–64 total and reserve 0–6 for Direct generation. Higher totals use more memory and can increase latency.",
     );
     egui::Grid::new("display-image-counts")
         .spacing([8., 4.])
         .show(ui, |ui| {
-            ui.strong("Copy queue");
+            ui.strong("Queue");
             ui.strong("Total");
             ui.strong("Reserved");
             ui.end_row();
@@ -455,7 +447,10 @@ fn display_images(ui: &mut Ui, rules: &mut Rules, members: &[Rule]) {
                 let (name, help) = description(pair[0]);
                 ui.label(name).on_hover_text(help);
                 for &rule in pair {
-                    ui.horizontal(|ui| image_input(ui, rules, rule));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        image_input(ui, rules, rule);
+                    });
                 }
                 ui.end_row();
             }
@@ -545,10 +540,10 @@ mod tests {
         let tuning = Tuning::read(
             |_| None,
             |key| match key {
-                "pacing_display_images_transfer" => Some(5),
-                "pacing_display_images_compute" => Some(6),
-                "pacing_display_images_graphics" => Some(7),
-                "pacing_display_images_encode" => Some(8),
+                "pacing_display_images_transfer" => Some(9),
+                "pacing_display_images_compute" => Some(12),
+                "pacing_display_images_graphics" => Some(16),
+                "pacing_display_images_encode" => Some(64),
                 "pacing_generated_images_transfer" => Some(0),
                 "pacing_generated_images_compute" => Some(1),
                 "pacing_generated_images_graphics" => Some(2),
@@ -557,13 +552,53 @@ mod tests {
             },
         );
         for (i, pair) in QUEUES.chunks_exact(2).enumerate() {
-            assert_eq!(label(pair[0], Rules::DEFAULT[pair[0]]), "Auto");
+            assert_eq!(Rules::DEFAULT[pair[0]], [7, 7, 8, 7][i]);
             assert_eq!(Rules::DEFAULT[pair[1]], 3);
-            assert_eq!(tuning.rules[pair[0]], 5 + i as u8);
+            assert_eq!(tuning.rules[pair[0]], [9, 12, 16, 64][i]);
             assert_eq!(tuning.rules[pair[1]], i as u8);
         }
         let invalid = Tuning::read(|_| None, |_| Some(1));
-        assert_eq!(invalid.rules[TotalCompute], 0);
+        assert_eq!(invalid.rules[TotalCompute], 7);
+    }
+
+    #[test]
+    fn image_totals_are_numbers_in_the_themed_grid() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, &crate::theme::current(&ctx));
+        for encode in [false, true] {
+            let mut tuning = Tuning::DEFAULT;
+            tuning.rules.set(TotalTransfer, 8);
+            tuning.rules.set(ReservedTransfer, 2);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(340., 500.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| group(ui, &mut tuning, IMAGES, image_rules(encode), true),
+            );
+            output.textures_delta.clear();
+            let mut totals = Vec::new();
+            let mut resets = 0;
+            for shape in output.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    assert_ne!(t.galley.text(), "Auto");
+                    if matches!(t.galley.text(), "7" | "8") {
+                        assert!(!t.galley.elided);
+                        totals.push(t.galley.text().to_owned());
+                    }
+                    if t.galley.text() == "Reset" {
+                        assert!(t.pos.x + t.galley.rect.right() <= 340.);
+                        resets += 1;
+                    }
+                }
+            }
+            let expected = ["8", "7", "8", "7"];
+            assert_eq!(totals, &expected[..if encode { 4 } else { 3 }]);
+            assert_eq!(resets, 2);
+        }
     }
 
     #[test]
@@ -585,7 +620,7 @@ mod tests {
             (out.shapes, rules)
         };
         for (shown, typed, total, reserved) in
-            [("Auto", "8", 8, 3), ("3", "2", 8, 2), ("2", "9", 8, 2)]
+            [("7", "12", 12, 3), ("3", "2", 12, 2), ("2", "9", 12, 2)]
         {
             let pos = draw(vec![])
                 .0

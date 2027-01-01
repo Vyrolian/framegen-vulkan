@@ -590,7 +590,7 @@ impl Factory {
         lower: &vk::SwapchainCreateInfoKHR<'_>,
         modes: &[vk::PresentModeKHR],
     ) -> u32 {
-        if self.transport().is_some() || !self.independent || lower.min_image_count >= 8 {
+        if self.transport().is_some() || !self.independent {
             return 0;
         }
         self.support

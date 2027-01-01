@@ -278,7 +278,7 @@ It is possible if all of these hold. They are checked when the swapchain is crea
 - The route is `compute-wsi`, and the [driver synchronizes explicitly](swapchain.md#explicit-synchronization).
 - The surface allows the usage and enough images, and the driver can release an image without showing it (`VK_EXT_swapchain_maintenance1`).
 
-The [display image settings](../CONFIGURATION-REFERENCE.md#display-images) request a total and reserve part of it for Direct. With four game images the default is seven display images with three reserved. Only the worker acquires their images. With `compatibility`, a zero reservation or an unsupported route, the worker copies generated frames. If the bookings cannot be made, the swapchain is [created again](swapchain.md#creating-the-lower-swapchain) without bookings.
+The [display image settings](../CONFIGURATION-REFERENCE.md#display-images) request a total and reserve part of it for Direct. Compute, Transfer and Encode default to seven display images, Graphics to eight. All reserve three for generation when possible. Only the worker acquires their images. With `compatibility`, a zero reservation or an unsupported route, the worker copies generated frames. If the bookings cannot be made, the swapchain is [created again](swapchain.md#creating-the-lower-swapchain) without bookings.
 
 The total number of bookings cannot exceed the requested display count minus the strictest mode minimum, or leave fewer than two images outside the bookings. Generated frames get their own bookings first. The worker uses any remaining capacity for up to three real-frame bookings on the graphics queue.
 

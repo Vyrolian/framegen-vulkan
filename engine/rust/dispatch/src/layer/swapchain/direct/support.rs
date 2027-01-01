@@ -12,7 +12,8 @@ use std::{mem, ptr, slice, time::Duration};
 
 mod mesa;
 
-/// One queue's requested lower swapchain and Direct budget. Zero total is Auto.
+/// One queue's requested lower swapchain and Direct budget. Only a smaller
+/// retry or an unmanaged caller uses zero for the original sizing rule.
 #[derive(Clone, Copy)]
 pub(super) struct DisplayImages {
     pub total: u32,
@@ -24,11 +25,13 @@ impl DisplayImages {
         let wanted = u32::from(uses.draws) * self.generated + u32::from(uses.places) * 3;
         let own = requested.max(minimum);
         let total = if self.total == 0 {
-            own.saturating_add(wanted)
+            own.saturating_add(wanted).min(8)
         } else {
             self.total
         };
-        let count = own.max(total.min(maximum).min(8));
+        // Storage and both direct generation backends accept 64 lower images.
+        // The separate game image ring still has its own limit of eight.
+        let count = own.max(total.min(maximum).min(64));
         (count, reservation_count(count, minimum, wanted))
     }
 }
@@ -432,7 +435,8 @@ impl Queries {
         let automatic = app
             .min_image_count
             .max(minimum)
-            .saturating_add(3 * uses.count());
+            .saturating_add(3 * uses.count())
+            .min(8);
         (slots != 0).then_some(Ahead {
             count,
             extra: count.saturating_sub(automatic),
@@ -704,7 +708,7 @@ mod tests {
         assert_eq!(manual.count(4, 3, 5, direct), (5, 2));
         for minimum in 1..=8 {
             for base in minimum.max(2)..=8 {
-                for total in 2..=8 {
+                for total in 2..=64 {
                     for generated in 0..=6 {
                         let requested = DisplayImages { total, generated };
                         let (count, slots) = requested.count(base, minimum, image_limit(0), direct);

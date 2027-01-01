@@ -130,13 +130,13 @@ rules! {
     Calm => ("pacing_delay_memory", 0, 3, 3),
     Reserve => ("pacing_delay_reserve", 0, 32, 4),
     RecoveryLimit => ("pacing_recovery_limit", 0, 50, 10),
-    TotalTransfer => ("pacing_display_images_transfer", 0, 8, 0),
+    TotalTransfer => ("pacing_display_images_transfer", 2, 64, 7),
     ReservedTransfer => ("pacing_generated_images_transfer", 0, 6, 3),
-    TotalCompute => ("pacing_display_images_compute", 0, 8, 0),
+    TotalCompute => ("pacing_display_images_compute", 2, 64, 7),
     ReservedCompute => ("pacing_generated_images_compute", 0, 6, 3),
-    TotalGraphics => ("pacing_display_images_graphics", 0, 8, 0),
+    TotalGraphics => ("pacing_display_images_graphics", 2, 64, 8),
     ReservedGraphics => ("pacing_generated_images_graphics", 0, 6, 3),
-    TotalEncode => ("pacing_display_images_encode", 0, 8, 0),
+    TotalEncode => ("pacing_display_images_encode", 2, 64, 7),
     ReservedEncode => ("pacing_generated_images_encode", 0, 6, 3),
 }
 
@@ -182,7 +182,7 @@ impl Rules {
 
     pub fn set(&mut self, rule: Rule, value: u8) {
         let (_, min, max, _) = rule.spec();
-        if (min..=max).contains(&value) && !(value == 1 && rule.display_total()) {
+        if (min..=max).contains(&value) {
             self.0[rule as usize] = value;
         }
     }
