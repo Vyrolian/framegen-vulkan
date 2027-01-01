@@ -127,6 +127,7 @@ impl Rate {
 
 #[derive(Clone, Copy)]
 enum Sample {
+    Cleared,
     Unreliable,
     Game(u64),
     Output(u64),
@@ -152,6 +153,7 @@ struct Period {
 impl Period {
     fn add(&mut self, sample: Sample) {
         match sample {
+            Sample::Cleared => {}
             Sample::Unreliable => self.unreliable = true,
             Sample::Game(at) => self.game.add(at),
             Sample::Output(at) => self.outputs.add(at),
@@ -355,6 +357,23 @@ impl Stats {
         }
         self.recent.push_back((now, sample));
         self.run_samples = (self.run_samples + 1).min(ROLLING);
+    }
+
+    /// End the Anti-Lag readings without losing unrelated session statistics.
+    pub(super) fn clear_anti_lag(&mut self) {
+        self.session.timings[ANTI_LAG_SUBMIT] = Histogram::default();
+        self.session.timings[ANTI_LAG_SCREEN] = Histogram::default();
+        // Keep positions intact for the display timestamp rollback window.
+        for (_, sample) in &mut self.recent {
+            if matches!(sample, Sample::Timing(ANTI_LAG_SUBMIT | ANTI_LAG_SCREEN, _)) {
+                *sample = Sample::Cleared;
+            }
+        }
+        // A reply already buffered behind an earlier missing callback can
+        // otherwise bring back a pre-switch measurement.
+        for pending in &mut self.pending {
+            pending.latency[2] = None;
+        }
     }
 
     pub(super) fn game(&mut self, now: u64, entered: u64) {

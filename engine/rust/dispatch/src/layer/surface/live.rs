@@ -47,6 +47,8 @@ pub(in crate::layer) struct Routes {
 pub(in crate::layer) struct Frame {
     pub entered: u64,
     pub anti_lag_ns: u64,
+    /// A single unpaired input can lack a timestamp while Anti-Lag remains active.
+    pub anti_active: bool,
     pub reflex: u64,
     pub swapchain: vk::SwapchainKHR,
     pub multiplier: usize,
@@ -187,6 +189,7 @@ struct Latency {
     first: u64,
     markers: [Marker; HISTORY],
     sources: [Source; HISTORY],
+    anti_active: bool,
     stats: Stats,
     session: [Mean; 4],
     recent: [Mean; 4],
@@ -201,6 +204,7 @@ impl Default for Latency {
             first: 0,
             markers: [Marker::default(); HISTORY],
             sources: [Source::default(); HISTORY],
+            anti_active: false,
             stats: Stats::default(),
             session: Default::default(),
             recent: Default::default(),
@@ -245,6 +249,14 @@ impl Latency {
         if tag.context != self.context || tag.source < self.first {
             return;
         }
+        if self.anti_active && !frame.anti_active {
+            // Older outputs and their callbacks may still arrive after the switch.
+            for source in &mut self.sources {
+                source.anti_lag_ns = 0;
+            }
+            self.stats.clear_anti_lag();
+        }
+        self.anti_active = frame.anti_active;
         let mut simulation = 0;
         let slot = &mut self.markers[frame.reflex as usize % HISTORY];
         if frame.reflex != 0 && slot.swapchain == frame.swapchain && slot.id == frame.reflex {
@@ -257,7 +269,7 @@ impl Latency {
             context: tag.context,
             ordinal: tag.source,
             entered: frame.entered,
-            anti_lag_ns: if frame.anti_lag_ns <= frame.entered {
+            anti_lag_ns: if frame.anti_active && frame.anti_lag_ns <= frame.entered {
                 frame.anti_lag_ns
             } else {
                 0
@@ -764,6 +776,7 @@ mod tests {
             source,
             Frame {
                 anti_lag_ns: 7 * MS,
+                anti_active: true,
                 ..frame(0, 2)
             },
         );
@@ -779,12 +792,65 @@ mod tests {
             source,
             Frame {
                 anti_lag_ns: 13 * MS,
+                anti_active: true,
                 ..frame(0, 2)
             },
         );
         assert_eq!(
             l.presented(source, REQUEST, 12 * MS, 16 * MS),
             [None, Some(4 * MS), None]
+        );
+    }
+
+    #[test]
+    fn switching_anti_lag_off_clears_only_its_live_readings() {
+        let mut r = Readings::default();
+        let real = |id| Tag {
+            ordinal: id,
+            ..tag(17, id, 0)
+        };
+        let input = |ns| Frame {
+            anti_active: true,
+            anti_lag_ns: ns,
+            ..frame(0, 2)
+        };
+        let shown = |id| Event::Presented {
+            tag: real(id),
+            request: Request { id, ..REQUEST },
+            at: (11 + id) * MS,
+            refresh: 0,
+            flags: 7,
+        };
+        for id in 1..=3 {
+            r.apply(Event::Source(real(id), input(7 * MS)), 12 * MS);
+            r.apply(Event::Output(real(id), MAILBOX, 12 * MS, 0), 12 * MS);
+            r.apply(Event::Requested(real(id), id), 12 * MS);
+        }
+        r.apply(shown(1), 14 * MS);
+        r.apply(shown(3), 15 * MS); // waiting for feedback 2
+        r.apply(Event::Source(real(4), input(0)), 16 * MS);
+        let active = r.snapshot(17 * MS).unwrap();
+        // An ambiguous input association must not be mistaken for Off.
+        assert_eq!(active.matches("submit_count=3 screen_count=1").count(), 2);
+
+        r.apply(Event::Source(real(5), frame(0, 2)), 18 * MS);
+        r.apply(shown(2), 19 * MS);
+        let off = r.snapshot(20 * MS).unwrap();
+        assert_eq!(
+            off.matches("submit_count=0 screen_count=0 submit=- screen=-")
+                .count(),
+            2
+        );
+        assert_eq!(off.matches("latency=3 ").count(), 2);
+        assert_eq!(off.matches("delay=1000,1000,1000").count(), 2);
+
+        r.apply(Event::Source(real(6), input(10 * MS)), 21 * MS);
+        r.apply(Event::Output(real(6), MAILBOX, 12 * MS, 0), 21 * MS);
+        let on = r.snapshot(22 * MS).unwrap();
+        assert_eq!(
+            on.matches("submit_count=1 screen_count=0 submit=2000,2000,2000 screen=-")
+                .count(),
+            2
         );
     }
 

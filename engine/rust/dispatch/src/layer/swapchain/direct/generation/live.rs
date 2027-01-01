@@ -339,6 +339,7 @@ struct Latency {
     present_wait: u64,
     /// End of the matched Anti-Lag input hold or a unique diagnostic sample.
     anti_lag: Time,
+    anti_active: bool,
     /// The latest arrival, for the trace.
     wait: Wait,
     gated: u64,
@@ -601,6 +602,7 @@ impl Live {
         };
         Frame {
             entered,
+            anti_active: self.latency.anti_active,
             anti_lag_ns: if anti_lag_ns <= entered {
                 anti_lag_ns
             } else {
@@ -701,6 +703,7 @@ impl Live {
         // A matching Anti-Lag INPUT/PRESENT pair dates input, not simulation.
         // Consume it even on a transition frame that cannot use a beat.
         let tells = gate && self.token.tells();
+        self.latency.anti_active = tells;
         let input = tells.then(|| self.token.anti_start(handed.at)).flatten();
         let paired = input.as_ref().and_then(release::Schedule::matched_time);
         let anti = input.filter(|_| {
