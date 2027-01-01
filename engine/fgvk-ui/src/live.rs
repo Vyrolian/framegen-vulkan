@@ -4,7 +4,7 @@
 mod parse;
 mod stats;
 pub use stats::Reading;
-pub(crate) use stats::{table, Period, Submission};
+pub(crate) use stats::{table, Host, Period, Submission};
 #[cfg(test)]
 mod tests;
 
@@ -197,6 +197,7 @@ impl Follower {
         let mut readings = Readings::default();
         let mut periods = [None, None];
         let mut submissions = [None, None];
+        let mut host = [None, None];
         let mut invalid = false;
         let mut simulation = Latency::default();
         let mut application = Latency::default();
@@ -210,6 +211,8 @@ impl Follower {
                 }
             } else if let Some((index, context, data)) = stats::submission(line) {
                 submissions[index] = Some((context, data));
+            } else if let Some((index, context, data)) = stats::host(line) {
+                host[index] = Some((context, data));
             } else if let Some(record) = parse_line(line) {
                 readings.apply(record);
             } else if let Some(values) =
@@ -224,11 +227,13 @@ impl Follower {
                 idle = true;
             }
         }
-        for (period, extra) in periods.iter_mut().zip(submissions) {
-            if let (Some(p), Some((context, data))) = (period, extra) {
-                if p.context == context {
-                    p.submission = data;
-                }
+        for ((period, extra), host) in periods.iter_mut().zip(submissions).zip(host) {
+            let Some(p) = period else { continue };
+            if let Some((_, data)) = extra.filter(|(context, _)| *context == p.context) {
+                p.submission = data;
+            }
+            if let Some((_, data)) = host.filter(|(context, _)| *context == p.context) {
+                p.host = data;
             }
         }
         if let [Some(session), Some(recent)] = periods {

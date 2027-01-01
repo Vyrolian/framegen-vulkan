@@ -12,7 +12,9 @@ const COPY: usize = 4;
 const MULTI: usize = 5;
 const SUBMIT_MID: usize = 6;
 const SUBMIT_MULTI: usize = 7;
-const SERIES: [&str; 8] = [
+const SUBMIT_GAP: usize = 8;
+const SUBMIT_DELAY: usize = 9;
+const SERIES: [&str; 10] = [
     "midpoint",
     "gap",
     "simulation",
@@ -21,6 +23,8 @@ const SERIES: [&str; 8] = [
     "multi",
     "midpoint",
     "multi",
+    "gap",
+    "delay",
 ];
 
 /// One microsecond resolution through 1024 µs. Double the bucket width every
@@ -179,7 +183,10 @@ impl Period {
             "fgvk-live-submit version=1 context={context} {period} unreliable={}",
             u8::from(self.unreliable)
         );
-        self.series(out, SUBMIT_MID..SERIES.len());
+        self.series(out, SUBMIT_MID..SUBMIT_GAP);
+        let _ = write!(out, "fgvk-live-host version=1 context={context} {period} mid={} multi={} gap_count={} latency={}",
+            self.timings[MID].count, self.timings[MULTI].count, self.timings[GAP].count, self.timings[APP].count);
+        self.series(out, SUBMIT_GAP..SERIES.len());
     }
 
     fn series(&self, out: &mut String, range: std::ops::Range<usize>) {
@@ -319,9 +326,13 @@ impl Stats {
         self.add(now, Sample::Game(if entered == 0 { now } else { entered }));
     }
 
-    pub(super) fn output(&mut self, now: u64, tag: Tag, started: u64) {
+    pub(super) fn output(&mut self, now: u64, tag: Tag, started: u64, entered: u64) {
         let ordinal = tag.ordinal;
         if ordinal != 0 && ordinal <= self.last_output {
+            return;
+        }
+        if started == 0 {
+            self.submitted = Sequence::default();
             return;
         }
         self.add(now, Sample::Output(started));
@@ -339,6 +350,7 @@ impl Stats {
             match sample {
                 Sample::Timing(MID, ns) => self.add(now, Sample::Timing(SUBMIT_MID, ns)),
                 Sample::Timing(MULTI, ns) => self.add(now, Sample::Timing(SUBMIT_MULTI, ns)),
+                Sample::Timing(GAP, ns) => self.add(now, Sample::Timing(SUBMIT_GAP, ns)),
                 _ => {}
             }
         }
@@ -351,6 +363,9 @@ impl Stats {
         });
         if tag.generated != 0 {
             return;
+        }
+        if entered != 0 && entered <= started {
+            self.add(now, Sample::Timing(SUBMIT_DELAY, started - entered));
         }
         if let Some(ns) = measured {
             self.add(now, Sample::Timing(COPY, ns));
@@ -601,7 +616,7 @@ mod tests {
     fn real_copies_join_by_ordinal_and_never_use_generated_ticks() {
         let mut s = Stats::default();
         for n in 1..=4 {
-            s.output(MS, tag(n, (n % 2) as usize), MS);
+            s.output(MS, tag(n, (n % 2) as usize), MS, 0);
         }
         s.copy(MS, 1, [0, 45_000_000], 1.);
         s.copy(MS, 2, [10, 100_010], 2.);
@@ -614,20 +629,20 @@ mod tests {
     #[test]
     fn placed_copies_do_not_displace_a_worker_query_or_count_twice() {
         let mut s = Stats::default();
-        s.output(MS, tag(1, 0), MS);
+        s.output(MS, tag(1, 0), MS, 0);
         s.copy(MS, 2, [0, MS], 1.);
         s.copy(MS, 3, [0, 100_000], 2.);
         s.copy(MS, 3, [0, MS], 1.);
-        s.output(MS, tag(2, 1), MS);
-        s.output(MS, tag(3, 0), MS);
+        s.output(MS, tag(2, 1), MS, 0);
+        s.output(MS, tag(3, 0), MS, 0);
         s.copy(MS, 2, [0, MS], 1.);
         s.copy(MS, 3, [0, MS], 1.);
-        s.output(MS, tag(3, 0), MS);
+        s.output(MS, tag(3, 0), MS, 0);
         assert_eq!(s.session.timings[COPY].count, 1);
         assert_eq!(s.session.timings[COPY].percentiles(), Some([200; 3]));
         for n in 4..4 + HISTORY as u64 {
             s.copy(MS, n, [0, 91_000], 1.);
-            s.output(MS, tag(n, 0), MS);
+            s.output(MS, tag(n, 0), MS, 0);
         }
         assert!(s.early_copies.is_empty());
         s.copy(MS, 1, [0, 500_000], 1.);
@@ -645,7 +660,7 @@ mod tests {
         }
         assert_eq!(s.early_copies.len(), HISTORY);
         for ordinal in n + 1..=2 * n {
-            s.output(MS, tag(ordinal, 0), MS);
+            s.output(MS, tag(ordinal, 0), MS, 0);
         }
         assert!(s.early_copies.is_empty());
         assert_eq!(s.copies.len(), HISTORY);
@@ -705,13 +720,39 @@ mod tests {
     }
 
     #[test]
+    fn host_measurements_survive_bad_display_times_and_missing_feedback() {
+        let mut s = Stats::default();
+        for (i, (sent, entered)) in [(11, 1), (16, 4), (21, 11), (27, 12), (33, 23)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = i as u64 + 1;
+            let t = tag(id, i % 2);
+            s.request(MS, t, id);
+            s.output(MS, t, sent * MS, entered * MS);
+            s.answer(MS, id, Some((4 * MS, 6)), sent * MS, [None; 2]);
+        }
+        assert_eq!(s.session.timings[SUBMIT_DELAY].count, 3);
+        assert_eq!(s.session.timings[SUBMIT_GAP].percentiles(), Some([2000; 3]));
+        assert_eq!(s.session.timings[SUBMIT_MID].percentiles(), Some([0; 3]));
+        let mut out = String::new();
+        s.write(&mut out, MS, 11);
+        assert!(out.contains("session mid=0 multi=0 gap_count=0 latency=0 gap=2000,2000,2000 delay=10000,10000,10000"));
+        s.output(2 * MS, tag(6, 0), 35 * MS, 0);
+        s.output(2 * MS, tag(7, 0), 40 * MS, 41 * MS);
+        assert_eq!(s.session.timings[SUBMIT_DELAY].count, 3);
+        s.output(3 * MS, tag(8, 0), 50 * MS, 42 * MS);
+        assert_eq!(s.session.timings[SUBMIT_DELAY].count, 4);
+    }
+
+    #[test]
     fn repeated_display_times_do_not_replace_submission_measurements() {
         let mut s = Stats::default();
         for (i, us) in [1000, 6013, 11000].into_iter().enumerate() {
             let n = i as u64 + 1;
             let t = tag(n, usize::from(i == 1));
             s.request(MS, t, n);
-            s.output(MS, t, us * 1000);
+            s.output(MS, t, us * 1000, 0);
         }
         for (n, at) in [(2, 9), (1, 5), (3, 9)] {
             s.feedback(MS, n, Some((at * MS, 6)));
@@ -835,7 +876,7 @@ mod tests {
         let mut s = Stats::default();
         for t in [MS, 11 * MS, 6 * SECOND, 6 * SECOND + 20 * MS] {
             s.game(t, t);
-            s.output(t, tag(t, 0), t);
+            s.output(t, tag(t, 0), t, 0);
             s.copy(t, t, [0, if t < SECOND { 10_000 } else { 200_000 }], 1.);
         }
         let mut out = String::new();

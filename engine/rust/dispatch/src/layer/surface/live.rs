@@ -511,8 +511,18 @@ impl Readings {
                 window.application[mode_slot(frame.mode)] += 1;
             }
             Event::Output(tag, mode, started) => {
-                if let Some(stats) = self.stats(tag) {
-                    stats.output(now, tag, started);
+                if let Some(l) = self
+                    .latencies
+                    .iter_mut()
+                    .find(|l| l.context == tag.context && tag.source >= l.first)
+                {
+                    let source = l.sources[tag.source as usize % HISTORY];
+                    let entered = if source.context == tag.context && source.ordinal == tag.source {
+                        source.entered
+                    } else {
+                        0
+                    };
+                    l.stats.output(now, tag, started, entered);
                 }
                 let window = self.window(tag.context);
                 window.outputs += 1;

@@ -19,10 +19,18 @@ pub(crate) struct Submission {
     pub multi: Percentiles,
 }
 
+#[derive(Default)]
+pub(crate) struct Host {
+    pub gap: Percentiles,
+    pub delay: Percentiles,
+    pub display_counts: Option<[u64; 4]>,
+}
+
 /// What the table shows for one period.
 #[derive(Default)]
 pub(crate) struct Period {
     pub submission: Submission,
+    pub host: Host,
     pub context: u64,
     pub game: Option<f64>,
     pub shown: Option<f64>,
@@ -70,6 +78,7 @@ pub(super) fn parse(line: &str) -> Option<(usize, Period)> {
     let mut field = |key: &str| it.next()?.strip_prefix(key);
     let period = Period {
         submission: Submission::default(),
+        host: Host::default(),
         context,
         game: number(field("game=")?, 1e9)?,
         shown: number(field("shown=")?, 1e9)?,
@@ -89,6 +98,36 @@ pub(super) fn parse(line: &str) -> Option<(usize, Period)> {
         multi: triple(field("multi=")?)?,
     };
     it.next().is_none().then_some((index, period))
+}
+
+pub(super) fn host(line: &str) -> Option<(usize, u64, Host)> {
+    let mut fields = line
+        .strip_prefix("fgvk-live-host version=1 ")?
+        .split_ascii_whitespace();
+    let context = fields.next()?.strip_prefix("context=")?.parse().ok()?;
+    let index = match fields.next()? {
+        "session" => 0,
+        "recent" => 1,
+        _ => return None,
+    };
+    let mut count = |name: &str| fields.next()?.strip_prefix(name)?.parse::<u64>().ok();
+    let display_counts = Some([
+        count("mid=")?,
+        count("multi=")?,
+        count("gap_count=")?,
+        count("latency=")?,
+    ]);
+    let gap = triple(fields.next()?.strip_prefix("gap=")?)?;
+    let delay = triple(fields.next()?.strip_prefix("delay=")?)?;
+    fields.next().is_none().then_some((
+        index,
+        context,
+        Host {
+            gap,
+            delay,
+            display_counts,
+        },
+    ))
 }
 
 pub(super) fn submission(line: &str) -> Option<(usize, u64, Submission)> {
@@ -172,6 +211,21 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
         };
         add("Display timing", periods.map(quality),
             "The compositor gave early, repeated or reversed display times. Partial means only reliable stretches contribute to display timing. FPS and loss counts still use compositor feedback.", true, true);
+        for (index, label) in [
+            "Display midpoint samples",
+            "Display spacing samples",
+            "Real gap samples",
+            "Present latency samples",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let counts = periods.map(|p| p.host.display_counts.map(|n| n[index]));
+            if counts.iter().any(|n| n.is_some_and(|n| n > 0)) {
+                add(label,counts.map(|n|value(n,|n|n.to_string())),
+                    "Number of usable display measurements behind the percentiles. A few samples may represent only a brief stretch of the run.",false,false);
+            }
+        }
     }
     let micros = |x: u64| format!("{x} µs");
     let millis = |x: u64| format!("{:.2} ms", x as f64 / 1000.);
@@ -199,6 +253,20 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
             micros,
             "Distance from evenly spaced present calls between real frames, before display.",
         );
+    }
+    if unreliable
+        || periods
+            .iter()
+            .any(|p| p.output.is_some() && p.shown.is_none())
+    {
+        if periods.iter().any(|p| p.host.gap.is_some()) {
+            series("Real submit gap change",periods.map(|p|p.host.gap),millis,
+                "Absolute change between consecutive intervals at FGVK’s real-frame present calls, before display.");
+        }
+        if periods.iter().any(|p| p.host.delay.is_some()) {
+            series("Game present to submit",periods.map(|p|p.host.delay),millis,
+                "From the game entering present to FGVK calling the driver for that real frame. Excludes later driver, compositor and screen time.");
+        }
     }
     if session.midpoint.is_some()
         || recent.midpoint.is_some()

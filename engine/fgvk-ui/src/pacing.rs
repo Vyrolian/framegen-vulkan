@@ -24,6 +24,8 @@ pub enum Timing {
     Spacing,
     SubmitMidpoint,
     SubmitSpacing,
+    SubmitGap,
+    SubmitDelay,
     GapChange,
     Simulation,
     Application,
@@ -67,6 +69,7 @@ struct Output {
     started: u64,
     modes: Modes,
     asked: bool,
+    has_entry: bool,
     /// The compositor's answer. A discarded output has no time on screen.
     answer: Option<Option<(u64, u64, u64)>>, // Time, clock and flags.
 }
@@ -146,6 +149,7 @@ impl Raw {
             "output" if !failed && output.started != 0 => {
                 output.source = source;
                 output.modes.generated = generated != 0;
+                output.has_entry = output.entered != 0;
                 if output.entered == 0 {
                     output.entered = arrival;
                 }
@@ -270,7 +274,6 @@ impl Raw {
             }
         }
         let mut outputs: Vec<_> = self.outputs.into_iter().collect();
-        outputs.retain(|(_, output)| output.started != 0);
         outputs.sort_unstable_by_key(|&(key, _)| key);
         for swapchain in outputs.chunk_by_mut(|a, b| a.0 .0 == b.0 .0) {
             check_display_times(swapchain);
@@ -279,6 +282,13 @@ impl Raw {
             for &((context, ordinal), output) in swapchain.iter() {
                 log.outputs.push((output.started, output.modes));
                 submitted.next(&mut log, ordinal, output.modes, Some(output.started), true);
+                if !output.modes.generated && output.has_entry && output.started >= output.entered {
+                    log.add(
+                        Timing::SubmitDelay,
+                        output.started,
+                        output.started - output.entered,
+                    );
+                }
                 if output.scheduled != 0 {
                     let late = output.started.saturating_sub(output.scheduled);
                     log.add(Timing::Late, output.started, late);
@@ -334,38 +344,40 @@ impl Raw {
     }
 }
 
-// A timestamp before the present call, or two indistinguishable successive
-// presentations, makes the whole run suspect. Dropping only the impossible
-// points would bias the remaining distribution. Keep good runs across a
-// switch of present mode, VSync or scanout in the same capture.
+// Match Live's five-second exclusion on both sides of a clock fault.
+// A raw log dates each output by its present call, instead of the snapshot
+// writer's observation time. Never carry the exclusion across a change of
+// the compositor's VSync or scanout flags. Each output is visited at most
+// once when removing earlier samples, even if every timestamp is bad.
 fn check_display_times(chain: &mut [((u64, u64), Output)]) {
     let mut start = 0;
     let mut previous = None;
     let mut mode = None;
-    let mut bad = false;
+    let mut resume = 0;
     for i in 0..chain.len() {
         let output = chain[i].1;
         let Some(Some((at, MONOTONIC, flags))) = output.answer else {
             continue;
         };
-        let next = (output.modes.output, flags & (VSYNC | ZERO_COPY));
+        let next = flags & (VSYNC | ZERO_COPY);
         if mode.replace(next).is_some_and(|last| last != next) {
-            if bad {
-                for (_, output) in &mut chain[start..i] {
-                    output.modes.unreliable = true;
-                }
-            }
             start = i;
             previous = None;
-            bad = false;
+            resume = 0;
         }
-        bad |= at < output.started || previous.is_some_and(|last| at <= last);
+        if at < output.started || previous.is_some_and(|last| at <= last) {
+            while start < i && output.started.saturating_sub(chain[start].1.started) >= 5 * SECOND {
+                start += 1;
+            }
+            for (_, entry) in &mut chain[start..=i] {
+                entry.modes.unreliable = true;
+            }
+            start = i + 1;
+            resume = output.started.saturating_add(5 * SECOND);
+        } else if output.started < resume {
+            chain[i].1.modes.unreliable = true;
+        }
         previous = Some(at);
-    }
-    if bad {
-        for (_, output) in &mut chain[start..] {
-            output.modes.unreliable = true;
-        }
     }
 }
 
@@ -420,8 +432,13 @@ impl Screen {
                 .checked_sub(left)
                 .filter(|&gap| gap != 0)
                 .inspect(|&gap| {
-                    if let Some(previous) = self.gap.filter(|_| !submitted) {
-                        log.add(Timing::GapChange, at, gap.abs_diff(previous));
+                    if let Some(previous) = self.gap {
+                        let metric = if submitted {
+                            Timing::SubmitGap
+                        } else {
+                            Timing::GapChange
+                        };
+                        log.add(metric, at, gap.abs_diff(previous));
                     }
                     let mut previous = left;
                     let ordered = self.generated.iter().all(|&t| {
@@ -574,6 +591,19 @@ impl Log {
         };
         let spread = |kind| Some(self.spread(kind, period)?.map(|ns| (ns + 500) / 1000));
         Period {
+            host: live::Host {
+                gap: spread(Timing::SubmitGap),
+                delay: spread(Timing::SubmitDelay),
+                display_counts: Some(
+                    [
+                        Timing::Midpoint,
+                        Timing::Spacing,
+                        Timing::GapChange,
+                        Timing::Application,
+                    ]
+                    .map(|kind| self.timing(kind, period).len() as u64),
+                ),
+            },
             submission: live::Submission {
                 unreliable: outputs.iter().any(|(_, m)| m.unreliable),
                 midpoint: spread(Timing::SubmitMidpoint),
@@ -871,6 +901,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_clock_fault_does_not_invalidate_the_whole_log() {
+        let mut text = String::new();
+        for i in 1..=15 {
+            let tag = format!("{HEADER}context=1 source={i} ordinal={i} generated=0");
+            let sent = i * SECOND;
+            let at = if i == 8 { sent - 1 } else { sent + MS };
+            let _ = writeln!(
+                text,
+                "{tag} event=output entered_ns={} started_ns={sent} feedback=1",
+                sent - 2 * MS
+            );
+            let _ = writeln!(
+                text,
+                "{tag} event=presented clock_id=1 presented_ns={at} flags=6"
+            );
+        }
+        let log = log(&text);
+        let all = 0..log.length;
+        let period = log.period(&all);
+        assert_eq!(period.host.display_counts, Some([0, 0, 2, 6]));
+        assert_eq!(period.host.delay, Some([2000; 3]));
+        assert_eq!(period.host.gap, Some([0; 3]));
+        assert_eq!(log.timing(Timing::SubmitDelay, &all).len(), 15);
+        assert_eq!(log.timing(Timing::SubmitGap, &all).len(), 13);
+        assert_eq!(log.shown.len(), 15);
+        assert!(log.lost.is_empty());
+    }
+
+    #[test]
     fn impossible_feedback_marks_only_that_mode_and_keeps_submission_times() {
         let mut text = String::new();
         for (i, (flags, sent, shown)) in [
@@ -912,6 +971,9 @@ pub(crate) mod tests {
         let bad = log.period(&(15 * MS..log.length));
         assert!(bad.submission.unreliable);
         assert_eq!(bad.submission.midpoint, Some([0; 3]));
+        assert_eq!(bad.host.gap, Some([0; 3]));
+        assert_eq!(bad.host.display_counts, Some([0; 4]));
+        assert_eq!(log.timing(Timing::SubmitDelay, &full).len(), 4);
         assert_eq!(bad.midpoint, None);
         assert_eq!(bad.application, None);
         assert!(!log.period(&(0..14 * MS)).submission.unreliable);
