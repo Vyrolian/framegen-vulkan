@@ -114,8 +114,10 @@ pub struct Context {
     first: Option<vk::CommandBuffer>,
     /// One per phase.
     source: Vec<vk::CommandBuffer>,
-    /// One per phase, for models that work on source pairs.
+    /// Per phase, zero, one or three consecutive buffers.
     pair: Vec<vk::CommandBuffer>,
+    /// Private timeline for the two boundaries within a split pair.
+    split: vk::Semaphore,
     /// One per phase and destination.
     generate: Vec<Vec<vk::CommandBuffer>>,
     /// The same for outputs exactly halfway, if the model treats them apart.
@@ -193,6 +195,7 @@ impl Context {
                 first: None,
                 source: Vec::new(),
                 pair: Vec::new(),
+                split: vk::Semaphore::null(),
                 generate: Vec::new(),
                 midpoint: Vec::new(),
                 constants: std::ptr::null_mut(),
@@ -245,9 +248,24 @@ impl Context {
             direct,
         );
         let variants = 1 + usize::from(!graph.midpoint.is_empty());
-        let each = 1 + usize::from(!graph.pair.is_empty()) + variants * destinations.len();
+        let pair = &graph.pair;
+        let pieces = match graph.pair_splits {
+            Some([a, b]) if self.outputs == 1 && 0 < a && a < b && b < pair.len() => {
+                vec![&pair[..a], &pair[a..b], &pair[b..]]
+            }
+            Some(_) => return Err(Error::new("invalid generation split")),
+            None if pair.is_empty() => Vec::new(),
+            None => vec![&pair[..]],
+        };
+        let each = 1 + pieces.len() + variants * destinations.len();
         // SAFETY: new command buffers from this context's own pool.
         unsafe {
+            if graph.pair_splits.is_some() {
+                let mut kind = vk::SemaphoreTypeCreateInfo::default()
+                    .semaphore_type(vk::SemaphoreType::TIMELINE);
+                let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+                self.split = d.create_semaphore(&info, None)?;
+            }
             let info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.pool)
                 .command_buffer_count((1 + PHASES * each) as u32);
@@ -274,10 +292,10 @@ impl Context {
                     self.order(command, &[]);
                     resources.record(command, &graph.source, phase, 0);
                 })?);
-                if !graph.pair.is_empty() {
+                for piece in &pieces {
                     self.pair.push(record(&|command| {
                         self.order(command, &[]);
-                        resources.record(command, &graph.pair, phase, 0);
+                        resources.record(command, piece, phase, 0);
                     })?);
                 }
                 let mut row = |finish: &[Vec<Batch>]| -> Result<Vec<_>> {
@@ -497,8 +515,8 @@ impl Context {
     }
 
     /// Optionally replace the first private destination with an acquired
-    /// image. Only the first submission waits for its acquire and signals
-    /// presentation. All outputs retain the usual timeline values.
+    /// image. The first submission waits for its acquire. Completing the
+    /// first output signals presentation. All outputs retain the usual values.
     ///
     /// # Safety
     /// The contract of `schedule` applies. The direct image must be acquired
@@ -550,8 +568,10 @@ impl Context {
         let source = self.released + 1;
         let mut commands: Vec<_> = self.first.into_iter().collect();
         commands.push(self.source[phase]);
+        let pair_start = commands.len();
         if !samples.is_empty() {
-            commands.extend(self.pair.get(phase));
+            let stride = self.pair.len() / PHASES;
+            commands.extend_from_slice(&self.pair[phase * stride..(phase + 1) * stride]);
         }
         let generate: Vec<_> = samples
             .iter()
@@ -585,34 +605,61 @@ impl Context {
         let stages = [vk::PipelineStageFlags::ALL_COMMANDS; 2];
         let source_values = [source, 0];
         let ready_values = [signals[0], 0];
-        values[0] = values[0]
-            .wait_semaphore_values(&source_values[..width])
-            .signal_semaphore_values(&ready_values[..width]);
         commands.extend(generate.first());
         commands.extend(stamp);
-        // A single output already has its final timestamp in the first
-        // submission. Never add a submit or move the per-output signals.
+
+        // Keep the original acquire wait at the front. Each internal point
+        // orders one piece before the next, including across command buffers.
+        // The next source is strictly above both points even after a skip.
+        let split = !self.split.is_null() && !samples.is_empty();
+        let mut submits = Vec::with_capacity(count + if split { 2 } else { 0 });
+        let private = slice::from_ref(&self.split);
+        let points = [source, signals[0]];
+        let mut links = [vk::TimelineSemaphoreSubmitInfo::default(); 2];
+        let mut input = &waits[..width];
+        let mut incoming = &source_values[..width];
+        let mut remaining = &commands[..];
+        if split {
+            for (i, link) in links.iter_mut().enumerate() {
+                let (piece, tail) = remaining.split_at(if i == 0 { pair_start + 1 } else { 1 });
+                let point = &points[i..=i];
+                *link = link
+                    .wait_semaphore_values(incoming)
+                    .signal_semaphore_values(point);
+                submits.push(
+                    vk::SubmitInfo::default()
+                        .push_next(link)
+                        .wait_semaphores(input)
+                        .wait_dst_stage_mask(&stages[..input.len()])
+                        .command_buffers(piece)
+                        .signal_semaphores(private),
+                );
+                input = private;
+                incoming = point;
+                remaining = tail;
+            }
+        }
+        values[0] = values[0]
+            .wait_semaphore_values(incoming)
+            .signal_semaphore_values(&ready_values[..width]);
+        // Timestamps and external signals stay with the output they measure.
         let last = last_stamp.map(|cmd| [generate[count - 1], cmd]);
-        let submits: Vec<_> = values
-            .iter_mut()
-            .enumerate()
-            .map(|(i, values)| {
-                let submit = vk::SubmitInfo::default().push_next(values);
-                if i == 0 {
-                    submit
-                        .wait_semaphores(&waits[..width])
-                        .wait_dst_stage_mask(&stages[..width])
-                        .signal_semaphores(&ready[..width])
-                        .command_buffers(&commands)
-                } else {
-                    let output = match &last {
-                        Some(pair) if i + 1 == count => &pair[..],
-                        _ => &generate[i..=i],
-                    };
-                    submit.signal_semaphores(timeline).command_buffers(output)
-                }
-            })
-            .collect();
+        submits.extend(values.iter_mut().enumerate().map(|(i, values)| {
+            let submit = vk::SubmitInfo::default().push_next(values);
+            if i == 0 {
+                submit
+                    .wait_semaphores(input)
+                    .wait_dst_stage_mask(&stages[..input.len()])
+                    .signal_semaphores(&ready[..width])
+                    .command_buffers(remaining)
+            } else {
+                let output = match &last {
+                    Some(pair) if i + 1 == count => &pair[..],
+                    _ => &generate[i..=i],
+                };
+                submit.signal_semaphores(timeline).command_buffers(output)
+            }
+        }));
         // One call accepts the whole batch or none of it.
         // SAFETY: the caller synchronizes the queue. All commands are idle.
         if let Err(status) = unsafe { self.device.queue_submit(queue, &submits, vk::Fence::null()) }
@@ -683,7 +730,12 @@ impl Drop for Context {
             return;
         }
         // SAFETY: all work that used these commands has finished.
-        unsafe { self.device.destroy_command_pool(self.pool, None) };
+        unsafe {
+            if !self.split.is_null() {
+                self.device.destroy_semaphore(self.split, None);
+            }
+            self.device.destroy_command_pool(self.pool, None);
+        }
     }
 }
 

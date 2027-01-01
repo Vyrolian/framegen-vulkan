@@ -35,6 +35,8 @@ There is one built-in model, Sleet. It runs at every resolution, in SDR and HDR,
 
 Sleet works at every resolution and in HDR, directly on the game's own pictures. Fast mode is the default. It keeps neural HUD separation and simplifies motion tracking and reconstruction to reduce GPU time. Fast camera turns can leave trails around characters, moving labels and translucent details. Set `FGVK_SLEET_FAST=0` before launching the game to select full quality, and unset it to return to Fast. Check for `model=sleet` and `fast=1` or `fast=0` in the renderer log. The setting has no effect on Lossless Scaling.
 
+If the compositor misses refreshes during 2× generation, try `FGVK_SLEET_SPLIT=1` for one launch. When the renderer log says `model=sleet` and `split=1`, Sleet divides its work into three ordered pieces on the same queue. This can let the compositor run sooner on a busy GPU. It can also increase generation time. Compare displayed FPS, discarded frames and game FPS in the same scene. Unset the variable to restore normal scheduling. The experiment only applies when Sleet is set up for one generated image per source.
+
 ## Settings window
 
 Run `~/.local/bin/fgvk` with no arguments to open the settings window. A second settings invocation exits if the window is already open. You can still launch games with `fgvk <command>`. The window edits `~/.config/framegen-vulkan/conf.toml`, keeps its comments, and writes the file atomically. If the file is invalid, the window shows the problem and leaves the file unchanged. Changes made in a text editor appear in the window while it is open.

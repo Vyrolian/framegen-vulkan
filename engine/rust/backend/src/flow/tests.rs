@@ -26,6 +26,17 @@ fn check(settings: &Settings, fast: bool, wide: bool) {
     crate::graph::tests::check(&graph);
     programs(&graph).unwrap();
     assert_eq!(graph.finish.len(), settings.destinations);
+    if settings.outputs == 1 {
+        let scales: Vec<_> = graph
+            .pair
+            .iter()
+            .enumerate()
+            .filter(|(_, batch)| graph.passes[batch[0][0]].program == "coarse_scale")
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert_eq!(SEARCH_SPLITS, [scales[0], *scales.last().unwrap()]);
+        assert!(SEARCH_SPLITS[1] < graph.pair.len());
+    }
     // The full model keeps other values where the check leaves its own.
     for name in ["check_vertices", "vertex_detail"] {
         let used = graph.passes.iter().any(|pass| pass.program == name);
@@ -135,8 +146,9 @@ fn packed_hdr10_changes_only_the_two_read_only_sources() {
 fn the_full_model_is_a_diagnostic_choice() {
     let select = |value: Option<&'static str>| {
         Model::select(NATIVE, |name| {
-            assert_eq!(name, "FGVK_SLEET_FAST");
-            value.map(str::to_owned)
+            value
+                .filter(|_| name == "FGVK_SLEET_FAST")
+                .map(str::to_owned)
         })
     };
     assert!(select(None).fast && select(Some("1")).fast);
@@ -144,9 +156,29 @@ fn the_full_model_is_a_diagnostic_choice() {
 }
 
 #[test]
+fn split_generation_requires_an_explicit_request_and_one_output() {
+    for value in [None, Some("0"), Some("1"), Some("yes")] {
+        let model = Model::select(NATIVE, |name| {
+            value
+                .filter(|_| name == "FGVK_SLEET_SPLIT")
+                .map(str::to_owned)
+        });
+        assert!(model.fast);
+        assert_eq!(model.split, value == Some("1"));
+        for outputs in 1..=4 {
+            assert_eq!(
+                model.describe(true, outputs).contains("split=1"),
+                value == Some("1") && outputs == 1
+            );
+        }
+    }
+}
+
+#[test]
 fn a_device_without_matrices_uses_full_precision() {
     let model = |support| Model {
         fast: true,
+        split: false,
         support,
     };
     assert!(model(NATIVE).half(true) && !model(NATIVE).half(false));

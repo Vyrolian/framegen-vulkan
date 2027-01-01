@@ -107,6 +107,8 @@ pub struct Graph<P> {
     pub source: Vec<Batch>,
     /// Runs once before the first output of a source, if it has any.
     pub pair: Vec<Batch>,
+    /// Optional boundaries between pair batches for single-output scheduling.
+    pub pair_splits: Option<[usize; 2]>,
     /// Runs once for each output, whichever image receives it.
     pub shared: Vec<Batch>,
     /// Finishes into one particular destination.
@@ -135,6 +137,7 @@ impl<P> Graph<P> {
             passes: Vec::new(),
             source: Vec::new(),
             pair: Vec::new(),
+            pair_splits: None,
             shared: Vec::new(),
             finish: Vec::new(),
             midpoint: Vec::new(),

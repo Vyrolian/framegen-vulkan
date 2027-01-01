@@ -54,6 +54,8 @@ impl Support {
 pub struct Model {
     /// Skips the foreground search that only the full model uses.
     pub fast: bool,
+    /// Let the GPU schedule other clients between motion search levels.
+    pub split: bool,
     pub support: Support,
 }
 
@@ -63,6 +65,7 @@ impl Model {
     pub fn select(support: Support, variable: impl Fn(&str) -> Option<String>) -> Self {
         Self {
             fast: variable("FGVK_SLEET_FAST").as_deref() != Some("0"),
+            split: variable("FGVK_SLEET_SPLIT").as_deref() == Some("1"),
             support,
         }
     }
@@ -74,12 +77,17 @@ impl Model {
 
     pub fn describe(self, half: bool, outputs: usize) -> String {
         format!(
-            "model=sleet precision={} grid=896x464 hud=neural capacity={outputs} fast={}",
+            "model=sleet precision={} grid=896x464 hud=neural capacity={outputs} fast={} split={}",
             if self.half(half) { "fp16" } else { "fp32" },
-            u32::from(self.fast)
+            u32::from(self.fast),
+            u32::from(self.split && outputs == 1)
         )
     }
 }
+
+// End the first piece after the L6 predictions and the second after L3.
+// Each boundary is between whole batches, including their parallel HUD work.
+const SEARCH_SPLITS: [usize; 2] = [2, 8];
 
 struct Settings {
     extent: vk::Extent2D,
@@ -222,6 +230,9 @@ pub fn prepare_direct(
         model.fast,
         model.support.wide,
     )?;
+    if model.split && exchange.outputs == 1 {
+        graph.pair_splits = Some(SEARCH_SPLITS);
+    }
     if let Some(format) = packed_sources {
         packed_hdr10(&mut graph, exchange.encoding, format)?;
     }

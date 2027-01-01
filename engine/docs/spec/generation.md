@@ -59,6 +59,10 @@ released = value + max(1, outputs)
 
 Every output has its own value, so that the worker can copy the first one while the GPU still makes the next one.
 
+The opt-in `FGVK_SLEET_SPLIT=1` experiment applies only to Sleet with capacity one. A batch that generates an image uses three submissions in the same queue call. The first waits for the source and any direct acquire, runs the initial and source commands, and ends after the L6 predictions. The second runs through the L3 predictions. The third runs the remaining pair commands, writes the output and any timestamp, and signals the normal output timeline and any direct presentation semaphore. This gives other GPU clients scheduling opportunities. It adds no queue, host wait or display timing input.
+
+The first two submissions signal `value` and `value + 1` on a separate timeline owned by the context. The following submission waits at `ALL_COMMANDS` for each corresponding point. Both points precede the external output signal. The next source value is greater than either point. Empty history batches and abandoned sources never use this private timeline. It retires with the command pool.
+
 With interval history enabled, fixed 2×–5× timestamps output 0 by default. The optional Real interval source timestamps the end of the source copy. A [GPU trace](diagnostics.md#trace) requests both timestamps independently of the pacing choice.
 
 Target FPS timestamps output 0 on a suitable caller queue. When the [output worker](output.md#a-target-rate) needs the entire batch or [rate selection](rate.md#lowest-multiplier-for-a-target) needs its completion time, also timestamp the last generated output. For one output the same query serves both purposes. Only a source generated according to its target plan can provide these times.
@@ -75,7 +79,7 @@ If the submission is refused, nothing was accepted. The caller then *abandons* t
 
 The generator records all its command buffers once when it opens. Later batches only submit them.
 
-What a pass binds depends on the batch number: the newest source alternates between two images, and the longest history of a model has three. The recordings therefore repeat every six batches. Six is also more than the three batches that may be in flight. For each phase there is one command buffer for the source part, one for the pair part, and one for each destination, in two versions if the model treats the exact midpoint differently.
+The newest source alternates between two images, and the longest history of a model has three. The recordings therefore repeat every six batches. Six is also more than the three batches that may be in flight. Each phase has one source command buffer, one buffer per pair piece when the model uses pairs, and one for each destination, in two versions if the model treats the exact midpoint differently.
 
 The initial commands move the generator's own images to `GENERAL`, clear those that start with a value, and run the first passes of the model for the older history entries. This makes the start look like a scene that stood still.
 
