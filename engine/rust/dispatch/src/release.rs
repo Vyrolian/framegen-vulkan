@@ -200,6 +200,15 @@ impl Owner {
         self.kinds.load(Relaxed)
     }
 
+    /// A token wait can occur *after* the game submits this frame. Inspect
+    /// the return without consuming the predictor's observation.
+    pub(crate) fn held_during_work(&self, first: Time, present: Time) -> bool {
+        self.kinds() & TOKENS != 0
+            && lock(&self.returned)
+                .latest
+                .is_some_and(|r| r.slept != Slept::Not && first < r.at && r.at <= present)
+    }
+
     /// The next frame of an application that waits on no token.
     pub fn set_acquire(&self, point: Option<Point>) {
         *lock(&self.acquire) = point;
@@ -780,6 +789,30 @@ mod tests {
             point(at(deadline)),
             at(now),
         );
+    }
+
+    #[test]
+    fn only_a_hold_after_work_started_can_hide_an_empty_queue() {
+        let owner = Owner::default();
+        let held = Returned {
+            at: at(20),
+            cap_ns: 0,
+            prediction: None,
+            slept: Slept::Prediction,
+        };
+        owner.went_on(held);
+        assert!(!owner.held_during_work(at(10), at(30)));
+        owner.kinds.store(Kind::LastSubmit as u32, Relaxed);
+        assert!(!owner.held_during_work(at(20), at(30)));
+        assert!(!owner.held_during_work(at(10), at(19)));
+        assert!(owner.held_during_work(at(10), at(20)));
+        assert_eq!(owner.take_returned(), Some(held));
+        assert!(!owner.held_during_work(at(10), at(30)));
+        owner.went_on(Returned {
+            slept: Slept::Not,
+            ..held
+        });
+        assert!(!owner.held_during_work(at(10), at(30)));
     }
 
     #[test]

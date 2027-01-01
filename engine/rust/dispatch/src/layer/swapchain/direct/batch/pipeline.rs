@@ -449,7 +449,9 @@ impl Producer {
         }
         // Taken before any work of this present submits.
         let (mark, blocked) = release::enter_present(call.queue);
-        let work = self.owner.feed.take(call.queue);
+        let work = self.owner.feed.at_present(call.queue, at, |first| {
+            self.live.token.held_during_work(first, at)
+        });
         // SAFETY: read the original singleton chain only during this call.
         let mut metadata = match unsafe { Metadata::read(call.chain, &self.modes, self.id2) } {
             Ok(value) if !value.timed() || self.timing => value,

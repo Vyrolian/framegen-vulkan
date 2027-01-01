@@ -146,7 +146,7 @@ Three threads share it under one mutex (`Hold`): the thread that presents report
 | --- | --- |
 | `ready` | When the game called present, before any wait of the layer in it, minus the time that the driver blocked the game's submissions for it |
 | `first` | When the first work of this source was submitted. Without followed submissions, `ready` |
-| `dry` | When the latest later submission came that found the work before it finished, or zero |
+| `dry` | Latest observation of a drained presenting queue at a later submission or at hand-over, or zero |
 | `after` | The time at which the game last went on after its [sleep](#the-sleep), minus the `end` of the prediction of that moment, together with the `period` that this prediction used. None if there was no prediction, the [hold](#the-hold) was for an earlier source at the prediction limit, or the game did not go on between the previous arrival and this one |
 | `slept` | The strongest reason of all sleeps that ended since the previous arrival: `prediction` before `deadline` before `not`. A present that itself waited for its [deadline](frame.md#reserve-a-source) counts as a sleep for the deadline. `not` if the game did not go on in this time |
 
@@ -158,7 +158,9 @@ A device has two such timelines, for the first two queues that present while the
 
 If the last signal is still pending or the counter query fails, the layer waits for that queue to become idle. It destroys the timeline only after the signal, a successful drain or device loss. If the drain fails for another reason, it logs the failure and leaves the timeline for device teardown.
 
-A frame can be handed over long after the batch before ended without any harm, because games submit most of their work earlier. In Cyberpunk 2077 the first submission comes about 5 ms before the present. So only `first` and `dry` tell whether the GPU stood still:
+A frame can be handed over long after the batch before ended without any harm, because games submit most of their work earlier. In Cyberpunk 2077 the first submission comes about 5 ms before the present. The predictor uses `first` and `dry` to estimate whether the queue ran out of work.
+
+If a token hold returned after the first submission and by present entry, check the same timeline once more before the layer submits anything. When the latest tracked submission has completed, set `dry` to present entry. A failed query or pending signal leaves the earlier observation intact. A game can submit its entire frame before waiting, leaving no further submission to detect that the queue drained. Treating the whole gap as busy GPU time would then increase the next hold and feed that delay back into the period estimate. The check neither waits nor samples presentation feedback.
 
 ```text
 starved(end) = first > end or dry > end          end: when the batch of the source before finished

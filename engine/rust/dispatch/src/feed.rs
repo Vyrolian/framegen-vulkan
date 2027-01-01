@@ -28,7 +28,7 @@ const PATIENCE: usize = 1000;
 pub struct Work {
     /// The first submission with work.
     pub first: Time,
-    /// The latest one after it that found the one before it finished.
+    /// Last observation of a drained queue at submission or hand-over.
     pub dry: Option<Time>,
 }
 
@@ -170,18 +170,38 @@ impl Feed {
             })
     }
 
+    fn finished(&self, line: &Line, submitted: u64) -> bool {
+        let mut finished = 0;
+        // SAFETY: this device owns the timeline until `retire`.
+        let result = unsafe { (self.counter)(self.device, line.timeline, &mut finished) };
+        result == vk::Result::SUCCESS && finished >= submitted
+    }
+
+    /// A game can submit all its work, wait on a token and then present.
+    /// No later submission would see the queue drain during that wait.
+    pub(crate) fn at_present(
+        &self,
+        queue: vk::Queue,
+        at: Time,
+        held: impl FnOnce(Time) -> bool,
+    ) -> Option<Work> {
+        let mut work = self.take(queue)?;
+        if held(work.first) {
+            let line = self.line(queue)?;
+            if self.finished(line, line.submitted.load(Relaxed)) {
+                work.dry = Some(at);
+            }
+        }
+        Some(work)
+    }
+
     fn note(&self, queue: vk::Queue, now: Time) -> Option<Ticket<'_>> {
         let line = self.line(queue).filter(|l| l.on.load(Relaxed))?;
         let submitted = line.submitted.load(Relaxed);
         if line.first.load(Relaxed) == 0 {
             line.first.store(now.ns(), Relaxed);
-        } else {
-            let mut finished = 0;
-            // SAFETY: this device owns the timeline until `retire`.
-            let result = unsafe { (self.counter)(self.device, line.timeline, &mut finished) };
-            if result == vk::Result::SUCCESS && finished >= submitted {
-                line.dry.store(now.ns(), Relaxed);
-            }
+        } else if self.finished(line, submitted) {
+            line.dry.store(now.ns(), Relaxed);
         }
         Some(Ticket {
             line,
@@ -414,6 +434,35 @@ mod tests {
                 };
                 feed.submit2(lower2, at, queue(1), &vec![batch; batches], fence)
             }
+        }
+    }
+
+    #[test]
+    fn a_wait_between_the_only_submit_and_present_can_hide_a_drained_queue() {
+        for old in [false, true] {
+            let feed = feed();
+            driver(|d| *d = Driver::default());
+            feed.follow(queue(1), true);
+            for (i, held, finished, failure, dry) in [
+                (1, true, 0, false, false),
+                (2, true, 2, false, true),
+                (3, false, 3, false, false),
+                (4, true, 4, true, false),
+            ] {
+                send(&feed, i * 10, 1, true, old);
+                driver(|d| {
+                    d.finished = finished;
+                    d.fail_counter = failure;
+                });
+                let at = Time::from_ns(i * 10 + 5);
+                let observed = feed.at_present(queue(1), at, |_| held).unwrap();
+                assert_eq!(observed.first, Time::from_ns(i * 10));
+                assert_eq!(observed.dry, dry.then_some(at));
+                assert_eq!(feed.take(queue(1)), None);
+            }
+            driver(|d| d.fail_counter = false);
+            // SAFETY: all four timeline signals completed.
+            unsafe { feed.retire(idle) };
         }
     }
 
