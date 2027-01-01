@@ -200,7 +200,7 @@ pub struct Advanced {
     pub compatibility: bool,
     pub copy_queue: CopyQueue,
     pub buffer_copy: Option<bool>,
-    pub isolate_output: bool,
+    pub isolate_output: Option<bool>,
     pub tuning: crate::tuning::Tuning,
 }
 
@@ -599,7 +599,7 @@ impl Config {
                 set_value(table, key, value);
             }
             update(table);
-            // Returning the last buffer preference to Auto still keeps this
+            // Returning the last preference to Auto still keeps this
             // GPU independent of the legacy defaults.
             if !crate::advanced::keys().any(|key| table.contains_key(key)) {
                 set_value(table, "output_route", Value::from("auto"));
@@ -626,18 +626,20 @@ impl Config {
         })
     }
 
-    pub fn set_isolate_output(&mut self, gpu: &str, value: bool) -> Result<(), String> {
-        self.edit_global(gpu, |table| {
-            set_value(table, "isolate_output", Value::from(value));
-        })
+    pub fn set_isolate_output(&mut self, gpu: &str, mode: Option<bool>) -> Result<(), String> {
+        self.set_switch(gpu, "isolate_output", mode)
     }
 
     pub fn set_buffer_copy(&mut self, gpu: &str, mode: Option<bool>) -> Result<(), String> {
+        self.set_switch(gpu, "buffer_copy", mode)
+    }
+
+    fn set_switch(&mut self, gpu: &str, key: &str, mode: Option<bool>) -> Result<(), String> {
         self.edit_global(gpu, |table| {
             if let Some(value) = mode {
-                set_value(table, "buffer_copy", Value::from(value));
+                set_value(table, key, Value::from(value));
             } else {
-                table.remove("buffer_copy");
+                table.remove(key);
             }
         })
     }
@@ -889,10 +891,7 @@ fn read_advanced(table: &dyn TableLike) -> Advanced {
             .get("compatibility")
             .and_then(Item::as_bool)
             .unwrap_or(false),
-        isolate_output: table
-            .get("isolate_output")
-            .and_then(Item::as_bool)
-            .unwrap_or(true),
+        isolate_output: table.get("isolate_output").and_then(Item::as_bool),
         buffer_copy: table.get("buffer_copy").and_then(Item::as_bool),
         tuning: crate::advanced::tuning(table),
         copy_queue: match table.get("copy_queue").and_then(Item::as_str) {
@@ -1712,7 +1711,7 @@ name='Auto'
         config.set_buffer_copy(a, None).unwrap();
         config.set_copy_queue(b, CopyQueue::Transfer).unwrap();
         config.set_compatibility(b, true).unwrap();
-        config.set_isolate_output(b, false).unwrap();
+        config.set_isolate_output(b, Some(false)).unwrap();
         config
             .set_tuning(b, crate::tuning::Tuning::DEFAULT)
             .unwrap();
@@ -1729,8 +1728,8 @@ name='Auto'
         assert_eq!(first.tuning.cadence_history, 3);
         let second = settings.gpus["GPU 2.0 [vendor]"];
         assert!(second.compatibility);
-        assert!(first.isolate_output);
-        assert!(!second.isolate_output);
+        assert_eq!(first.isolate_output, None);
+        assert_eq!(second.isolate_output, Some(false));
         assert_eq!(second.copy_queue, CopyQueue::Transfer);
         assert_eq!(second.tuning, crate::tuning::Tuning::DEFAULT);
         assert_eq!(second.buffer_copy, Some(true));
@@ -1826,8 +1825,10 @@ name='Auto'
         config.set_copy_queue("GPU", CopyQueue::Encode).unwrap();
         for mode in [Some(false), None, Some(true)] {
             config.set_buffer_copy("GPU", mode).unwrap();
+            config.set_isolate_output("GPU", mode.map(|v| !v)).unwrap();
             let saved = ready(&Config::open(Ok(path.clone())));
             assert_eq!(saved.gpus["GPU"].buffer_copy, mode);
+            assert_eq!(saved.gpus["GPU"].isolate_output, mode.map(|v| !v));
             assert_eq!(saved.gpus["GPU"].tuning, custom);
             assert_eq!(saved.profiles.len(), 2);
         }

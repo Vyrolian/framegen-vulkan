@@ -75,11 +75,41 @@ fn copy_options(ui: &mut Ui, queue: &mut CopyQueue, encode: bool) {
             CopyQueue::Compute,
             CopyQueue::Graphics,
         ] {
-            if q != CopyQueue::Encode || encode {
+            if q == CopyQueue::Encode && !encode {
+                ui.add_enabled_ui(false, |ui| ui.selectable_value(queue, q, copy_label(q)))
+                    .inner
+                    .on_disabled_hover_text("Requires a supported NVIDIA encode queue.");
+            } else {
                 ui.selectable_value(queue, q, copy_label(q));
             }
         }
     });
+}
+
+fn switch_options(ui: &mut Ui, mode: &mut Option<bool>, available: bool) {
+    ui.add_enabled_ui(available, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(mode, None, "Auto");
+            ui.selectable_value(mode, Some(true), "On");
+            ui.selectable_value(mode, Some(false), "Off");
+        });
+    });
+}
+
+fn isolation_unavailable(
+    gpu: &str,
+    route: Option<Output>,
+    queue: CopyQueue,
+) -> Option<&'static str> {
+    if !gpu.contains("RADV") {
+        Some("Requires the AMD RADV driver on Wayland.")
+    } else if matches!(route, Some(Output::Graphics | Output::Dmabuf)) {
+        Some("Requires Compute output on Wayland.")
+    } else if matches!(queue, CopyQueue::Graphics | CopyQueue::Encode) {
+        Some("Select Auto, Transfer or Compute for the frame copy queue.")
+    } else {
+        None
+    }
 }
 
 impl App {
@@ -118,20 +148,6 @@ impl App {
             );
         }
 
-        if gpu.contains("RADV") || gpu.contains("Radeon") {
-            let mut isolate = options.isolate_output;
-            if ui
-                .checkbox(
-                    &mut isolate,
-                    "Use a separate Vulkan device for presentation",
-                )
-                .changed()
-            {
-                let result = self.config.set_isolate_output(gpu, isolate);
-                self.report(result);
-            }
-            hint(ui, "Uses the same GPU. Applies to RADV on Wayland with compute output and compute or transfer copies. Auto can select either.");
-        }
         let mut copies = options.compatibility;
         generated_options(ui, &mut copies);
         if copies != options.compatibility {
@@ -229,6 +245,24 @@ impl App {
             let result = self.config.set_buffer_copy(gpu, mode);
             self.report(result);
         }
+        let unavailable = isolation_unavailable(gpu, route, queue);
+        let mut isolate = options.isolate_output;
+        let auto = if unavailable.is_some() {
+            Some(false)
+        } else {
+            route.map(|output| output == Output::Compute)
+        };
+        heading(ui, "Separate presentation device", auto.map(enabled), false);
+        switch_options(ui, &mut isolate, unavailable.is_none());
+        hint(
+            ui,
+            unavailable
+                .unwrap_or("Uses a second Vulkan device on the same GPU for Wayland presentation."),
+        );
+        if isolate != options.isolate_output {
+            let result = self.config.set_isolate_output(gpu, isolate);
+            self.report(result);
+        }
         let mut tuning = options.tuning;
         ui.push_id(gpu, |ui| {
             manual_pacing(ui, &mut tuning, encode, !copies, |ui, tuning| {
@@ -262,13 +296,7 @@ impl App {
             Some(c.buffer_auto(output, c.copies(output, queue)))
         });
         heading(ui, "Buffer copies", auto.map(enabled), live.is_some());
-        ui.add_enabled_ui(route != Some(Output::Graphics), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut mode, None, "Auto");
-                ui.selectable_value(&mut mode, Some(true), "On");
-                ui.selectable_value(&mut mode, Some(false), "Off");
-            });
-        });
+        switch_options(ui, &mut mode, route != Some(Output::Graphics));
         hint(
             ui,
             if route == Some(Output::Graphics) {
@@ -348,6 +376,70 @@ mod tests {
     }
 
     #[test]
+    fn separate_device_requires_radv_compute_output_and_compatible_copies() {
+        let gpu = "AMD Radeon 780M Graphics (RADV PHOENIX)";
+        for queue in [CopyQueue::Auto, CopyQueue::Transfer, CopyQueue::Compute] {
+            assert!(isolation_unavailable(gpu, Some(Output::Compute), queue).is_none());
+            assert!(isolation_unavailable(gpu, None, queue).is_none());
+            assert!(isolation_unavailable(gpu, Some(Output::Graphics), queue).is_some());
+            assert!(isolation_unavailable(gpu, Some(Output::Dmabuf), queue).is_some());
+            assert!(isolation_unavailable("NVIDIA", Some(Output::Compute), queue).is_some());
+        }
+        for queue in [CopyQueue::Graphics, CopyQueue::Encode] {
+            assert!(isolation_unavailable(gpu, Some(Output::Compute), queue).is_some());
+        }
+    }
+
+    #[test]
+    fn disabled_queue_and_device_controls_preserve_selection() {
+        for available in [false, true] {
+            let ctx = egui::Context::default();
+            let mut queue = CopyQueue::Auto;
+            let mut isolate = None;
+            let mut draw = |events| {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    copy_options(ui, &mut queue, available);
+                    switch_options(ui, &mut isolate, available);
+                });
+                out.textures_delta.clear();
+                out.shapes
+            };
+            for label in ["Encode", "Off"] {
+                let pos = draw(vec![])
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.galley.rect.center() + t.pos.to_vec2())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let click = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                draw(vec![egui::Event::PointerMoved(pos), click(true)]);
+                draw(vec![click(false)]);
+            }
+            assert_eq!(
+                queue,
+                if available {
+                    CopyQueue::Encode
+                } else {
+                    CopyQueue::Auto
+                }
+            );
+            assert_eq!(isolate, available.then_some(false));
+        }
+    }
+
+    #[test]
     fn supported_options_fit_the_default_and_narrow_widths() {
         for width in [340., 500.] {
             for encode in [true, false] {
@@ -370,6 +462,8 @@ mod tests {
                     heading(ui, "Frame copy queue", Some("Encode"), true);
                     copy_options(ui, &mut queue, encode);
                     output_options(ui, &mut output);
+                    heading(ui, "Separate presentation device", Some("Off"), false);
+                    switch_options(ui, &mut None, false);
                     manual_pacing(ui, &mut t, encode, !copies, |_, _| {});
                     assert_eq!(t, Tuning::DEFAULT);
                 });
@@ -413,7 +507,7 @@ mod tests {
                     assert!(!labels.contains(&label), "{label}");
                 }
                 assert!(position("Generated frames") < position("Manual pacing"));
-                assert_eq!(labels.contains(&"Encode"), encode);
+                assert!(labels.contains(&"Encode"));
                 assert!(
                     labels.contains(&"DMA-BUF") && labels.contains(&"Reset pacing to defaults")
                 );
