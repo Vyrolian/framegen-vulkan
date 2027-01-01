@@ -132,6 +132,30 @@ impl Handles {
         self.keep(allocated, Object::Memory)
     }
 
+    /// # Safety
+    /// The external image description and extension chain must be valid on this device.
+    pub(crate) unsafe fn unbound_image(
+        &mut self,
+        device: &ash::Device,
+        info: &vk::ImageCreateInfo<'_>,
+    ) -> Result<vk::Image> {
+        // SAFETY: guaranteed by the caller.
+        self.keep(unsafe { device.create_image(info, None) }, Object::Image)
+    }
+
+    /// # Safety
+    /// The device must support the requested external payload.
+    pub(crate) unsafe fn export_binary(&mut self, device: &ash::Device) -> Result<vk::Semaphore> {
+        let mut export = vk::ExportSemaphoreCreateInfo::default()
+            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+        // SAFETY: guaranteed by the caller.
+        self.keep(
+            unsafe { device.create_semaphore(&info, None) },
+            Object::Semaphore,
+        )
+    }
+
     /// An image with its own memory on the GPU.
     ///
     /// # Safety

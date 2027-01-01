@@ -258,6 +258,8 @@ fn display_images_follow_the_effective_queue() {
 
 #[derive(Clone)]
 pub(in crate::layer::swapchain) struct Factory {
+    pub(super) parent: Option<(loader::Instance, vk::PhysicalDevice)>,
+    pub(in crate::layer::swapchain) display: Option<Arc<super::isolation::Display>>,
     pub(in crate::layer::swapchain) health: Health,
     pub(super) families: Families,
     /// Screen images that are held ahead on this lower swapchain.
@@ -395,6 +397,8 @@ impl Factory {
             Ok(Arc::new(Self {
                 backend,
                 group_size,
+                parent: Some((*instance, physical)),
+                display: None,
                 health: Health::default(),
                 families: Families::new(compute, family, false),
                 first_slots: 0,
@@ -706,7 +710,7 @@ impl Factory {
             unsafe { self.private.enable_tail(&commands.timeline) };
         }
         // SAFETY: feature enablement and same-family private queue checked at setup.
-        let pool =
+        let mut pool =
             unsafe { Pool::create(self.source_count(app), self.private.clone(), None, commands)? };
         let mut owner = self.clone();
         if let Some(ahead) = ahead {
@@ -720,14 +724,19 @@ impl Factory {
         }
         let mut resources = Storage::default();
         let setup = resources
-            .allocate(&owner, state, handle, app, pool.count())
+            .allocate(&owner, state, handle, app, &mut pool)
             .and_then(|()| {
+                let images = if let Some(crossing) = &pool.crossing {
+                    crossing.sources.iter().map(|s| s.game.image).collect()
+                } else {
+                    resources.sources.clone()
+                };
                 let registration = self.layouts.track_with_usage(
-                    &resources.sources,
+                    &images,
                     app.image_usage,
                     self.split().is_some(),
                 )?;
-                let images = wsi::Images::new(&pool, resources.sources.clone().into_boxed_slice())?;
+                let images = wsi::Images::new(&pool, images.into_boxed_slice())?;
                 let schedule = self
                     .group_size
                     .map(|size| Scheduled::new(size, self.families.caller))

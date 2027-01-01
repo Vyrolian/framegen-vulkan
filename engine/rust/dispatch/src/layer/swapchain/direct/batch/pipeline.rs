@@ -553,7 +553,14 @@ impl Producer {
         }) {
             return self.fail(error);
         }
-        self.ahead = next_ahead;
+        // Acquired WSI images on RADV can inherit every submission on the
+        // display device. Finish handing them off before starting the next
+        // generation on that device. Game rendering remains independent.
+        self.ahead = if self.pool.crossing.is_some() {
+            0
+        } else {
+            next_ahead
+        };
         self.next = (set + 1) % self.live.sets();
         self.depth = self.depth.max(worker.depth());
         // Generation can overlap the previous FIFO callback. Let the game
@@ -631,8 +638,15 @@ impl Producer {
         metadata: &Metadata,
     ) -> Result<Staged> {
         with_stages(call.waits.len(), |masks| {
-            let bridge = Direct::bridge(&self.owner, &mut self.bridges, &call)?;
-            let waits = if bridge.is_some() {
+            let crossing = self.pool.crossing.as_ref();
+            let submit = self.owner.device.fp_v1_0().queue_submit;
+            let bridge = if let Some(link) = crossing {
+                link.begin(&call, &self.owner.private, submit)?;
+                None
+            } else {
+                Direct::bridge(&self.owner, &mut self.bridges, &call)?
+            };
+            let waits = if crossing.is_some() || bridge.is_some() {
                 bridge.as_slice()
             } else {
                 call.waits
@@ -642,7 +656,11 @@ impl Producer {
             let uses = self.owner.uses;
             let p = self.live.runtime.applied().resources;
             let mut caller = Caller {
-                queue: call.queue,
+                queue: if crossing.is_some() {
+                    self.owner.private.schedule(Ok)?
+                } else {
+                    call.queue
+                },
                 waits,
                 reuse: (release.0, self.releases[self.next]),
                 set: self.next,
@@ -682,7 +700,15 @@ impl Producer {
             // so no later submission may name it. Everything it covers is
             // consumed here, because the presented image belongs to the layer.
             let queue = call.queue;
-            if let Some(point) = caller.accepted {
+            if let Some(link) = crossing {
+                if let Some(point) = caller.accepted {
+                    job.after_source(point);
+                } else {
+                    // SAFETY: the acquire command already consumed the external signal.
+                    unsafe { job.stage_for_compute(&[], &[], vk::Fence::null()) }.result()?;
+                }
+                link.finish(call, &self.owner.private, submit, fence)?;
+            } else if let Some(point) = caller.accepted {
                 job.after_source(point);
                 // SAFETY: the caller owns this queue and its present fence.
                 unsafe { call.signal_source(self.owner.device.fp_v1_0().queue_submit, fence)? };

@@ -97,6 +97,7 @@ type WaitForPresent2 =
 type ReleaseImages = vk::PFN_vkReleaseSwapchainImagesEXT;
 
 pub(super) struct State {
+    displays: direct::isolation::Owners,
     output: fgvk_policy::profile::Output,
     pub(super) mismatch: Option<super::surface::Mismatch>,
     live: Registry<Route>,
@@ -140,6 +141,14 @@ impl State {
         Some(&self.factory.as_ref()?.feed)
     }
 
+    fn idle_result(&self, status: Status) -> Status {
+        self.observe(if status == Status::SUCCESS {
+            self.displays.idle()
+        } else {
+            status
+        })
+    }
+
     fn observe(&self, result: Status) -> Status {
         if let Some(factory) = &self.factory {
             factory.health.observe(result);
@@ -163,6 +172,7 @@ impl State {
         // SAFETY: each name fixes the type. Preserve a missing acquire2.
         unsafe {
             Ok(Self {
+                displays: Default::default(),
                 output: profiles
                     .as_ref()
                     .map(|p| p.startup.startup.output)
@@ -305,7 +315,7 @@ unsafe extern "system" fn device_idle(handle: vk::Device) -> Status {
         device
             .swapchains
             .as_ref()
-            .map_or(status, |state| state.observe(status))
+            .map_or(status, |state| state.idle_result(status))
     })
 }
 
@@ -323,7 +333,7 @@ unsafe extern "system" fn queue_idle(queue: vk::Queue) -> Status {
         device
             .swapchains
             .as_ref()
-            .map_or(status, |state| state.observe(status))
+            .map_or(status, |state| state.idle_result(status))
     })
 }
 
@@ -387,7 +397,11 @@ unsafe extern "system" fn destroy(
                     log!("framegen-vulkan: probe swapchain destroy");
                 }
             }
-            (state.destroy)(device, swapchain, alloc);
+            if let Some(owner) = state.displays.remove(swapchain) {
+                (owner.wsi.destroy_swapchain_khr)(owner.handle(), swapchain, alloc);
+            } else {
+                (state.destroy)(device, swapchain, alloc);
+            }
             Status::SUCCESS
         });
     }
@@ -683,10 +697,16 @@ unsafe extern "system" fn wait_present(
             let started = release::now();
             let status = match state.ids.wait(swapchain, id, timeout) {
                 Answer::Layer(status) => status,
-                Answer::Driver(left) => state
-                    .outputs
-                    .wait(swapchain, id, left)
-                    .unwrap_or_else(|| lower(device, swapchain, id, left)),
+                Answer::Driver(left) => {
+                    state.outputs.wait(swapchain, id, left).unwrap_or_else(|| {
+                        match state.displays.get(swapchain) {
+                            Some(d) => d
+                                .wait
+                                .map_or(FAILED, |wait| wait(d.handle(), swapchain, id, left)),
+                            None => lower(device, swapchain, id, left),
+                        }
+                    })
+                }
             };
             hold_present(swapchain, id, timeout, started, status)
         })
@@ -715,7 +735,12 @@ unsafe extern "system" fn wait_present2(
                             timeout: left,
                             ..*request
                         };
-                        lower(device, swapchain, &remaining)
+                        match state.displays.get(swapchain) {
+                            Some(d) => d
+                                .wait2
+                                .map_or(FAILED, |wait| wait(d.handle(), swapchain, &remaining)),
+                            None => lower(device, swapchain, &remaining),
+                        }
                     })
                 }
             };

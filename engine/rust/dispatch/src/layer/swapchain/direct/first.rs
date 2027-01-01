@@ -269,8 +269,14 @@ impl First {
         if factory.split().is_none() || storage.direct.is_some() || storage.targets.len() < 3 {
             return Err(UNSUPPORTED);
         }
-        let release = state.release_images().ok_or(UNSUPPORTED)?;
-        Self::open(factory, (state.acquire, release), handle, storage).map(Some)
+        let release = factory.release_fn(state).ok_or(UNSUPPORTED)?;
+        Self::open(
+            factory,
+            (factory.acquire_fn(state), release),
+            handle,
+            storage,
+        )
+        .map(Some)
     }
 
     pub(super) fn open(

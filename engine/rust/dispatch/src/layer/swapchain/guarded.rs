@@ -85,12 +85,15 @@ macro_rules! guarded {
         ) -> $ret {
             // SAFETY: the caller's own arguments, forwarded unchanged.
             unsafe {
-                find(device, $missing, |state| match state.guarded.$field {
+                find(device, $missing, |state| {
+                    let display=state.displays.get(swapchain);
+                    let (owner,commands)=display.as_ref().map_or((device,&state.guarded),|d|(d.handle(),&d.guarded));
+                    match commands.$field {
                     Some(lower) => state
                         .device(device)
-                        .command(swapchain, Command::Named($name), || lower(device, swapchain, $($arg),*)),
+                        .command(swapchain, Command::Named($name), || lower(owner, swapchain, $($arg),*)),
                     None => $missing,
-                })
+                }})
             }
         })*
     };
@@ -132,15 +135,17 @@ unsafe extern "system" fn hdr(
     // SAFETY: both arrays span count. Each element is independent of the others.
     unsafe {
         find(device, (), |state| {
-            let Some(lower) = state.guarded.hdr else {
-                return;
-            };
             for index in 0..count as usize {
                 let swapchain = swapchains.add(index);
+                let display = state.displays.get(*swapchain);
+                let (owner, commands) = display
+                    .as_ref()
+                    .map_or((device, &state.guarded), |d| (d.handle(), &d.guarded));
+                let Some(lower) = commands.hdr else { continue };
                 state.device(device).command(
                     *swapchain,
                     Command::Named(c"vkSetHdrMetadataEXT"),
-                    || lower(device, 1, swapchain, metadata.add(index)),
+                    || lower(owner, 1, swapchain, metadata.add(index)),
                 );
             }
         });
@@ -221,13 +226,17 @@ unsafe extern "system" fn past(
     // SAFETY: the caller's info is live for the call.
     unsafe {
         with_state(device.as_raw(), |state| {
-            let Some(lower) = state.guarded.past else {
+            let display = state.displays.get((*info).swapchain);
+            let (owner, commands) = display
+                .as_ref()
+                .map_or((device, &state.guarded), |d| (d.handle(), &d.guarded));
+            let Some(lower) = commands.past else {
                 return FAILED;
             };
             state.device(device).command(
                 (*info).swapchain,
                 Command::Named(c"vkGetPastPresentationTimingEXT"),
-                || lower(device, info, properties),
+                || lower(owner, info, properties),
             )
         })
     }

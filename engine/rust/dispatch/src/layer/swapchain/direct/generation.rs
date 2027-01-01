@@ -109,6 +109,36 @@ impl Setup {
             .unwrap_or_default()
     }
 
+    pub(super) fn matrices(&self) -> bool {
+        self.profiles
+            .as_ref()
+            .and_then(|p| p.sleet)
+            .is_some_and(|s| s.matrices)
+    }
+
+    pub(super) fn isolate_output(&self) -> bool {
+        self.profiles
+            .as_ref()
+            .is_some_and(|p| p.startup.startup.isolate_output && p.sleet.is_some())
+            && matches!(
+                self.requested_copy(),
+                CopyMode::Auto | CopyMode::Compute | CopyMode::Transfer
+            )
+    }
+
+    pub(super) unsafe fn on_display(
+        &mut self,
+        instance: &loader::Instance,
+        physical: vk::PhysicalDevice,
+        device: &loader::Device,
+    ) {
+        self.device_proc = device.get_proc;
+        // SAFETY: the display device belongs to this physical device and instance.
+        self.calibration = self
+            .cadence_period
+            .and_then(|_| unsafe { Calibration::load(instance, physical, device) });
+    }
+
     pub(super) fn buffer_copy(&self) -> Option<bool> {
         self.profiles.as_ref()?.startup.startup.buffer_copy
     }
@@ -767,7 +797,7 @@ impl Generator {
             color.encoding,
             fp16,
             matches!(options.algorithm, Algorithm::Lossless(_)),
-            if factory.families.caller { "caller" } else { "private" },
+            if factory.display.is_some() { "display" } else if factory.families.caller { "caller" } else { "private" },
             factory.private.copies(), self.packed_output, clock == Some(cadence::Clock::G1),
             clock == Some(cadence::Clock::Real),
             self.stamps.first().is_some_and(|s| s.split), clock == Some(cadence::Clock::Target));
@@ -847,7 +877,11 @@ impl Generator {
         let claim = match screen.as_ref().map(|(first, _)| first.claim(owner)) {
             Some(Err(error)) => {
                 if error != vk::Result::ERROR_DEVICE_LOST {
-                    self.abandon(&owner.device, queue, signal)?;
+                    self.abandon(
+                        &owner.device,
+                        queue.filter(|_| owner.display.is_none()),
+                        signal,
+                    )?;
                 }
                 return Err(error);
             }
@@ -883,7 +917,11 @@ impl Generator {
                 if error != vk::Result::ERROR_DEVICE_LOST
                     && owner.backend.as_ref().is_some_and(Setup::live) =>
             {
-                self.abandon(&owner.device, queue, signal)?;
+                self.abandon(
+                    &owner.device,
+                    queue.filter(|_| owner.display.is_none()),
+                    signal,
+                )?;
                 return Ok(None);
             }
             Ok(_) if inject => return Err(FAILED),
@@ -955,7 +993,7 @@ impl Generator {
         if let Some(caller) = caller {
             // SAFETY: the caller holds access to its queue. The slot was
             // just recorded, and its fence is unsignaled.
-            let status = unsafe {
+            let mut issue = || unsafe {
                 caller.source(
                     submit,
                     slot.command,
@@ -964,6 +1002,15 @@ impl Generator {
                     self.release,
                     signal,
                 )
+            };
+            let status = if owner.display.is_some() {
+                owner
+                    .private
+                    .schedule(|_| issue().result())
+                    .err()
+                    .unwrap_or(vk::Result::SUCCESS)
+            } else {
+                issue()
             };
             if status == vk::Result::SUCCESS {
                 self.caller_sources += 1;
@@ -1019,8 +1066,8 @@ impl Generator {
             }
         };
         match queue {
-            Some(queue) => submit(queue),
-            None => owner.private.schedule(submit),
+            Some(queue) if owner.display.is_none() => submit(queue),
+            _ => owner.private.schedule(submit),
         }
     }
 

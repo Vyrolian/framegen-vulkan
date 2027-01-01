@@ -16,6 +16,7 @@ const BASE: Profile<'static> = Profile {
         output: Output::Auto,
         compatibility: false,
         buffer_copy: None,
+        isolate_output: true,
         tuning: fgvk_policy::tuning::Tuning::DEFAULT,
         copy_queue: CopyMode::Auto,
         allow_fp16: false,

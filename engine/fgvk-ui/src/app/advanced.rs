@@ -118,6 +118,20 @@ impl App {
             );
         }
 
+        if gpu.contains("RADV") || gpu.contains("Radeon") {
+            let mut isolate = options.isolate_output;
+            if ui
+                .checkbox(
+                    &mut isolate,
+                    "Use a separate Vulkan device for presentation",
+                )
+                .changed()
+            {
+                let result = self.config.set_isolate_output(gpu, isolate);
+                self.report(result);
+            }
+            hint(ui, "Uses the same GPU. Applies to RADV on Wayland with compute output and compute or transfer copies. Auto can select either.");
+        }
         let mut copies = options.compatibility;
         generated_options(ui, &mut copies);
         if copies != options.compatibility {

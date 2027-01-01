@@ -463,6 +463,7 @@ fn factory(copies: Copies) -> Factory {
     let handle = vk::Device::from_raw(1);
     let queue = vk::Queue::from_raw;
     let instance = loader::Instance {
+        callbacks: None,
         handle: vk::Instance::null(),
         get_proc: instance_proc,
     };
@@ -485,6 +486,8 @@ fn factory(copies: Copies) -> Factory {
             f.1.get_semaphore_counter_value,
         );
         Factory {
+            parent: None,
+            display: None,
             health: Default::default(),
             families,
             first_slots: 0,

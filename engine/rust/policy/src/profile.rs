@@ -82,6 +82,8 @@ pub struct Startup {
     pub compatibility: bool,
     pub copy_queue: CopyMode,
     pub buffer_copy: Option<bool>,
+    /// Allow a separate logical device for RADV presentation.
+    pub isolate_output: bool,
     pub tuning: crate::tuning::Tuning,
 }
 

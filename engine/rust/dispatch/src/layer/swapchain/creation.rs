@@ -226,6 +226,38 @@ impl Attempt {
     }
 }
 
+#[test]
+fn unsupported_sharing_can_retry_but_device_or_surface_loss_stops_creation() {
+    for status in [
+        Status::ERROR_FEATURE_NOT_PRESENT,
+        Status::ERROR_INVALID_EXTERNAL_HANDLE,
+        Status::ERROR_FORMAT_NOT_SUPPORTED,
+    ] {
+        assert!(retry_on_game(status));
+    }
+    for status in [
+        Status::SUCCESS,
+        Status::ERROR_DEVICE_LOST,
+        Status::ERROR_SURFACE_LOST_KHR,
+        Status::ERROR_NATIVE_WINDOW_IN_USE_KHR,
+    ] {
+        assert!(!retry_on_game(status));
+    }
+}
+
+fn retry_on_game(error: Status) -> bool {
+    matches!(
+        error,
+        Status::ERROR_FEATURE_NOT_PRESENT
+            | Status::ERROR_EXTENSION_NOT_PRESENT
+            | Status::ERROR_FORMAT_NOT_SUPPORTED
+            | Status::ERROR_INITIALIZATION_FAILED
+            | Status::ERROR_INVALID_EXTERNAL_HANDLE
+            | Status::ERROR_OUT_OF_DEVICE_MEMORY
+            | Status::ERROR_OUT_OF_HOST_MEMORY
+    )
+}
+
 pub(super) unsafe extern "system" fn create(
     device: vk::Device,
     info: *const vk::SwapchainCreateInfoKHR<'_>,
@@ -288,6 +320,7 @@ pub(super) unsafe extern "system" fn create(
                 old,
             };
             let binding = state.origins.binding(app.surface);
+            let mut allow_isolation = alloc.is_null();
             loop {
                 let factory = match &prepared {
                     Ok(Some((factory, _))) if attempt.managed => {
@@ -298,6 +331,14 @@ pub(super) unsafe extern "system" fn create(
                     }
                     _ => None,
                 };
+                let factory = factory.map(|f| {
+                    if allow_isolation {
+                        f.isolate(state, app).unwrap_or(f)
+                    } else {
+                        f
+                    }
+                });
+                let display = factory.as_ref().and_then(|f| f.display.as_ref());
                 let direct = factory.as_ref().is_some_and(|f| f.transport().is_some());
                 let unadvertised = factory.as_ref().is_some_and(|f| f.unadvertised);
                 // The driver must find the surface free. Leave an unclaimed
@@ -338,7 +379,30 @@ pub(super) unsafe extern "system" fn create(
                     adjusted = adjusted.push_next(&mut cc);
                     log!("framegen-vulkan: requested uncompressed lower swapchain");
                 }
-                let result = (state.create)(device, &adjusted, alloc, output);
+                let (owner, create, destroy) =
+                    display.map_or((device, state.create, state.destroy), |d| {
+                        (
+                            d.handle(),
+                            d.wsi.create_swapchain_khr,
+                            d.wsi.destroy_swapchain_khr,
+                        )
+                    });
+                if !adjusted.old_swapchain.is_null()
+                    && state
+                        .displays
+                        .get(adjusted.old_swapchain)
+                        .map_or(device, |d| d.handle())
+                        != owner
+                {
+                    adjusted.old_swapchain = vk::SwapchainKHR::null();
+                }
+                let result = create(owner, &adjusted, alloc, output);
+                if display.is_some() && retry_on_game(result) {
+                    log!("framegen-vulkan: separate display creation failed ({result:?}), retrying on game device");
+                    attempt.old = vk::SwapchainKHR::null();
+                    allow_isolation = false;
+                    continue;
+                }
                 if result != Status::SUCCESS {
                     let fresh = || {
                         old == vk::SwapchainKHR::null()
@@ -375,6 +439,10 @@ pub(super) unsafe extern "system" fn create(
                         .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY),
                 });
                 let Err(error) = published else {
+                    if let Some(d) = display {
+                        state.displays.register(handle, d);
+                        log!("framegen-vulkan: separate presentation device active, sharing game images");
+                    }
                     if let Some(binding) = binding.as_ref().filter(|_| !direct) {
                         let _ = binding.release();
                     }
@@ -384,8 +452,14 @@ pub(super) unsafe extern "system" fn create(
                     }
                     break;
                 };
-                (state.destroy)(device, handle, alloc);
+                destroy(owner, handle, alloc);
                 output.write(vk::SwapchainKHR::null());
+                if display.is_some() && retry_on_game(error) {
+                    log!("framegen-vulkan: separate display setup failed ({error:?}), retrying on game device");
+                    attempt.old = vk::SwapchainKHR::null();
+                    allow_isolation = false;
+                    continue;
+                }
                 let launcher = LAUNCHER.get().is_some();
                 let managed = launcher && factory.is_some();
                 if !attempt.without_spares(extra, error)

@@ -216,6 +216,7 @@ fn run(mode: Mode) -> Result<(), vk::Result> {
         let result = (|| {
             let commands = Commands::load(
                 &loader::Instance {
+                    callbacks: None,
                     handle: instance.handle(),
                     get_proc: entry.static_fn().get_instance_proc_addr,
                 },

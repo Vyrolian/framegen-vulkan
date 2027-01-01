@@ -188,6 +188,15 @@ impl Ring {
         deferred_suboptimal: bool,
         signal: impl FnOnce(Option<Stamp>) -> Status,
     ) -> Result<Acquired, Status> {
+        self.acquire_indexed(timeout_ns, deferred_suboptimal, |_, stamp| signal(stamp))
+    }
+
+    pub(crate) fn acquire_indexed(
+        &self,
+        timeout_ns: u64,
+        deferred_suboptimal: bool,
+        signal: impl FnOnce(u32, Option<Stamp>) -> Status,
+    ) -> Result<Acquired, Status> {
         let (index, dependency) = {
             let mut state = self.state.lock().unwrap();
             let blocked = |s: &mut State| s.free.is_empty() && s.error.is_none();
@@ -215,7 +224,7 @@ impl Ring {
             state.phase[index as usize] = Phase::Signaling;
             (index, state.stamp[index as usize])
         };
-        let status = crate::contain(Status::ERROR_UNKNOWN, || signal(dependency));
+        let status = crate::contain(Status::ERROR_UNKNOWN, || signal(index, dependency));
         let mut state = self.state.lock().unwrap();
         if status != Status::SUCCESS {
             state.error.get_or_insert(status);

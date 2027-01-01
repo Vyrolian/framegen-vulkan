@@ -28,12 +28,12 @@ type Swapchain = vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT<'
 
 /// VkPhysicalDevicePresentTimingFeaturesEXT, newer than the bindings.
 #[repr(C)]
-struct Timing {
-    s_type: Tag,
-    p_next: *mut c_void,
-    timing: vk::Bool32,
-    absolute: vk::Bool32,
-    relative: vk::Bool32,
+pub(crate) struct Timing {
+    pub(crate) s_type: Tag,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) timing: vk::Bool32,
+    pub(crate) absolute: vk::Bool32,
+    pub(crate) relative: vk::Bool32,
 }
 
 /// # Safety

@@ -122,6 +122,7 @@ struct Renderer {
     output: Output,
     compatibility: bool,
     buffer_copy: Option<bool>,
+    isolate_output: bool,
     tuning: tuning::Tuning,
     copy_queue: CopyMode,
 }
@@ -145,6 +146,10 @@ impl Renderer {
                 .get("compatibility")
                 .and_then(Item::as_bool)
                 .unwrap_or(false),
+            isolate_output: shared
+                .get("isolate_output")
+                .and_then(Item::as_bool)
+                .unwrap_or(true),
             buffer_copy: shared.get("buffer_copy").and_then(Item::as_bool),
             tuning: advanced::tuning(shared),
             copy_queue: match shared.get("copy_queue").and_then(Item::as_str) {
@@ -170,6 +175,7 @@ impl Renderer {
             output: self.output,
             compatibility: self.compatibility,
             buffer_copy: self.buffer_copy,
+            isolate_output: self.isolate_output,
             tuning: self.tuning,
             copy_queue: self.copy_queue,
         }
@@ -314,6 +320,7 @@ impl Config {
                 output: Output::Auto,
                 compatibility: switch("FGVK_COMPATIBILITY", false),
                 buffer_copy: None,
+                isolate_output: true,
                 tuning: Default::default(),
                 copy_queue: CopyMode::Auto.with_override(get("FGVK_COPY_QUEUE").as_deref()),
             },

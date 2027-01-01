@@ -347,6 +347,8 @@ Elements of the present's chain that the layer does not know are skipped and log
 
 With `VK_EXT_present_timing` and a compositor that has commit timing, a present can say when it may be shown. The compositor then holds each output until its time, so a late wake-up or a slow copy before that does not move it.
 
+The [separate presentation device](swapchain.md#separate-presentation-device) uses the same planner. Its own device commands resolve the time domains, submit the timestamps and handle timing reports for its lower swapchains.
+
 ### When it is used
 
 All of these must hold:

@@ -193,14 +193,21 @@ pub struct Profile {
 }
 
 /// Startup settings shared by every game, even before a profile is selected.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Advanced {
     pub output: Output,
     /// Copies every frame instead of generating some in the screen image.
     pub compatibility: bool,
     pub copy_queue: CopyQueue,
     pub buffer_copy: Option<bool>,
+    pub isolate_output: bool,
     pub tuning: crate::tuning::Tuning,
+}
+
+impl Default for Advanced {
+    fn default() -> Self {
+        read_advanced(&Table::new())
+    }
 }
 
 /// Typed snapshot of the parts of the file the window edits.
@@ -619,6 +626,12 @@ impl Config {
         })
     }
 
+    pub fn set_isolate_output(&mut self, gpu: &str, value: bool) -> Result<(), String> {
+        self.edit_global(gpu, |table| {
+            set_value(table, "isolate_output", Value::from(value));
+        })
+    }
+
     pub fn set_buffer_copy(&mut self, gpu: &str, mode: Option<bool>) -> Result<(), String> {
         self.edit_global(gpu, |table| {
             if let Some(value) = mode {
@@ -876,6 +889,10 @@ fn read_advanced(table: &dyn TableLike) -> Advanced {
             .get("compatibility")
             .and_then(Item::as_bool)
             .unwrap_or(false),
+        isolate_output: table
+            .get("isolate_output")
+            .and_then(Item::as_bool)
+            .unwrap_or(true),
         buffer_copy: table.get("buffer_copy").and_then(Item::as_bool),
         tuning: crate::advanced::tuning(table),
         copy_queue: match table.get("copy_queue").and_then(Item::as_str) {
@@ -1695,6 +1712,7 @@ name='Auto'
         config.set_buffer_copy(a, None).unwrap();
         config.set_copy_queue(b, CopyQueue::Transfer).unwrap();
         config.set_compatibility(b, true).unwrap();
+        config.set_isolate_output(b, false).unwrap();
         config
             .set_tuning(b, crate::tuning::Tuning::DEFAULT)
             .unwrap();
@@ -1711,6 +1729,8 @@ name='Auto'
         assert_eq!(first.tuning.cadence_history, 3);
         let second = settings.gpus["GPU 2.0 [vendor]"];
         assert!(second.compatibility);
+        assert!(first.isolate_output);
+        assert!(!second.isolate_output);
         assert_eq!(second.copy_queue, CopyQueue::Transfer);
         assert_eq!(second.tuning, crate::tuning::Tuning::DEFAULT);
         assert_eq!(second.buffer_copy, Some(true));

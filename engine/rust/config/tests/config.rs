@@ -136,6 +136,7 @@ fn renderer_settings_follow_the_physical_gpu_while_game_choices_stay_on_the_prof
         buffer_copy=true
         cadence_history=6
         [gpu_settings."a.b"]
+        isolate_output=false
         output_route='compute'
         copy_queue='encode'
         compatibility=true
@@ -171,6 +172,8 @@ fn renderer_settings_follow_the_physical_gpu_while_game_choices_stay_on_the_prof
     assert_eq!(a.startup.output, Output::Compute);
     assert_eq!(a.startup.tuning.cadence_history, 1);
     assert_eq!(a.startup.buffer_copy, None);
+    assert!(!a.startup.isolate_output);
+    assert!(b.startup.isolate_output && default.startup.isolate_output);
     assert_eq!(b.startup.buffer_copy, Some(false));
     assert_eq!(b.startup.output, Output::Graphics);
     assert_eq!(b.startup.copy_queue, CopyMode::Auto);

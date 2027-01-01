@@ -61,6 +61,7 @@ pub(super) fn report() -> Result<(), String> {
         let result = (|| -> Result<(), vk::Result> {
             let commands = Commands::load(
                 &loader::Instance {
+                    callbacks: None,
                     handle: instance.handle(),
                     get_proc: entry.static_fn().get_instance_proc_addr,
                 },

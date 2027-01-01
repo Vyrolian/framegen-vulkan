@@ -106,7 +106,31 @@ unsafe fn consume<F, R>(
     Some(resolver)
 }
 
+/// Loader-provided entry points for a layer's own device, below this layer.
+pub type Make = unsafe extern "system" fn(
+    vk::Instance,
+    vk::PhysicalDevice,
+    *const vk::DeviceCreateInfo<'_>,
+    *const vk::AllocationCallbacks<'_>,
+    *mut vk::Device,
+    InstanceProc,
+    *mut Option<DeviceProc>,
+) -> Status;
+pub type Close = unsafe extern "system" fn(
+    vk::Device,
+    *const vk::AllocationCallbacks<'_>,
+    vk::PFN_vkDestroyDevice,
+);
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Callbacks {
+    pub make: Option<Make>,
+    pub close: Option<Close>,
+}
+
+#[derive(Clone, Copy)]
 pub struct Instance {
+    pub callbacks: Option<Callbacks>,
     pub handle: vk::Instance,
     pub get_proc: InstanceProc,
 }
@@ -178,7 +202,19 @@ pub unsafe fn create_instance(
             finish(
                 create(info, allocator, output),
                 output,
-                |handle| publish(Instance { handle, get_proc }),
+                |handle| {
+                    publish(Instance {
+                        handle,
+                        get_proc,
+                        // VK_LOADER_LAYER_CREATE_DEVICE_CALLBACK. Copy the pair before returning.
+                        callbacks: member::<Callbacks>(
+                            (*info).p_next,
+                            Tag::LOADER_INSTANCE_CREATE_INFO,
+                            2,
+                        )
+                        .map(|p| p.read()),
+                    })
+                },
                 |handle| {
                     let Some(raw) = get_proc(handle, c"vkDestroyInstance".as_ptr()) else {
                         return false;

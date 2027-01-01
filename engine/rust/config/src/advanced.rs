@@ -11,6 +11,7 @@ pub fn keys() -> impl Iterator<Item = &'static str> {
         "copy_queue",
         "nvidia_transfer_queue",
         "buffer_copy",
+        "isolate_output",
         "compatibility",
         "cadence_history",
         "midpoint_history",

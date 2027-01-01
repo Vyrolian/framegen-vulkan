@@ -42,6 +42,7 @@ fn any_profile(provisioned: bool, resources: Resources) -> Profile<'static> {
             allow_fp16: false,
             compatibility: false,
             buffer_copy: None,
+            isolate_output: true,
             tuning: crate::tuning::Tuning::DEFAULT,
             copy_queue: match kani::any::<u8>() % 5 {
                 0 => CopyMode::Auto,

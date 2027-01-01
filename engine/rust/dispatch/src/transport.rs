@@ -19,6 +19,8 @@ use std::{
 const FAILED: Status = Status::ERROR_INITIALIZATION_FAILED;
 const OOM: Status = Status::ERROR_OUT_OF_HOST_MEMORY;
 
+pub(crate) mod crossing;
+
 pub(crate) fn allocation_error(status: Status) -> bool {
     matches!(
         status,
@@ -86,6 +88,7 @@ pub struct Commands {
 
 #[must_use = "retire the pool explicitly after GPU completion"]
 pub struct Pool {
+    pub(crate) crossing: Option<Box<crossing::Crossing>>,
     ring: Arc<Ring>,
     private: Arc<Private>,
     caller: Option<vk::Queue>,
@@ -122,6 +125,7 @@ impl Pool {
     ) -> Result<Arc<Self>, Status> {
         let ring = Ring::new(count)?;
         let mut pool = Self {
+            crossing: None,
             ring,
             private,
             caller,
@@ -234,37 +238,42 @@ impl Pool {
         if semaphore == vk::Semaphore::null() && fence == vk::Fence::null() {
             return Err(Status::ERROR_VALIDATION_FAILED_EXT);
         }
-        self.ring.acquire(timeout_ns, suboptimal, |stamp| {
-            let release = stamp.map(|s| (self.release[s.lane as usize], s.value));
-            // SAFETY: this reservation exclusively owns the signal targets.
-            if fence == vk::Fence::null() && unsafe { self.host_signal(semaphore, release) } {
-                self.host.fetch_add(1, Relaxed);
-                return Status::SUCCESS;
-            }
-            let wait = release.map(|s| s.0);
-            let wait_value = release.map(|s| s.1);
-            let stage = release.map(|_| vk::PipelineStageFlags::ALL_COMMANDS);
-            let signal = (semaphore != vk::Semaphore::null()).then_some(semaphore);
-            let zero = signal.map(|_| 0);
-            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
-                .wait_semaphore_values(wait_value.as_slice())
-                .signal_semaphore_values(zero.as_slice());
-            let info = vk::SubmitInfo::default()
-                .wait_semaphores(wait.as_slice())
-                .wait_dst_stage_mask(stage.as_slice())
-                .signal_semaphores(signal.as_slice())
-                .push_next(&mut timeline);
-            // SAFETY: the release stamp was submitted before the ring handed
-            // this index back. Queue order covers preceding private work.
-            let result = unsafe {
-                self.private
-                    .submit_acquire(self.commands.submit, &info, fence)
-            };
-            if result == Status::SUCCESS {
-                self.queued.fetch_add(1, Relaxed);
-            }
-            result
-        })
+        self.ring
+            .acquire_indexed(timeout_ns, suboptimal, |index, stamp| {
+                if let Some(crossing) = &self.crossing {
+                    // SAFETY: the ring gives this call exclusive use of this image.
+                    return unsafe { crossing.acquire(index as usize, semaphore, fence) };
+                }
+                let release = stamp.map(|s| (self.release[s.lane as usize], s.value));
+                // SAFETY: this reservation exclusively owns the signal targets.
+                if fence == vk::Fence::null() && unsafe { self.host_signal(semaphore, release) } {
+                    self.host.fetch_add(1, Relaxed);
+                    return Status::SUCCESS;
+                }
+                let wait = release.map(|s| s.0);
+                let wait_value = release.map(|s| s.1);
+                let stage = release.map(|_| vk::PipelineStageFlags::ALL_COMMANDS);
+                let signal = (semaphore != vk::Semaphore::null()).then_some(semaphore);
+                let zero = signal.map(|_| 0);
+                let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                    .wait_semaphore_values(wait_value.as_slice())
+                    .signal_semaphore_values(zero.as_slice());
+                let info = vk::SubmitInfo::default()
+                    .wait_semaphores(wait.as_slice())
+                    .wait_dst_stage_mask(stage.as_slice())
+                    .signal_semaphores(signal.as_slice())
+                    .push_next(&mut timeline);
+                // SAFETY: the release stamp was submitted before the ring handed
+                // this index back. Queue order covers preceding private work.
+                let result = unsafe {
+                    self.private
+                        .submit_acquire(self.commands.submit, &info, fence)
+                };
+                if result == Status::SUCCESS {
+                    self.queued.fetch_add(1, Relaxed);
+                }
+                result
+            })
     }
 
     unsafe fn host_signal(
@@ -310,6 +319,10 @@ impl Pool {
     /// No pending operation may still access any release timeline. The
     /// device and dispatch must still be live.
     pub unsafe fn retire(self) {
+        if let Some(crossing) = self.crossing {
+            // SAFETY: the owner drained the game side as well as this pool.
+            unsafe { crossing.free() };
+        }
         for handle in self.release.into_iter().rev() {
             if handle != vk::Semaphore::null() {
                 // SAFETY: the pool is consumed after completion with its original allocator.
@@ -438,6 +451,10 @@ impl Job {
         fence: vk::Fence,
     ) -> (Status, Held) {
         let pool = self.pool;
+        let handoff = pool
+            .crossing
+            .as_ref()
+            .map(|c| c.sources[self.pending.index() as usize].return_to_game(lane));
         self.pending.submit_held(lane, |Stamp { value, .. }| {
             let release = pool.release[lane as usize];
             if release == vk::Semaphore::null() {
@@ -445,17 +462,28 @@ impl Job {
             }
             // A release alone has no copy to signal.
             let copied = target.as_ref().map(|t| t.copied);
-            let (signals, values) = ([copied.unwrap_or_default(), release], [0, value]);
+            let (signals, values) = (
+                [
+                    copied.unwrap_or_default(),
+                    release,
+                    handoff.map(|h| h.1).unwrap_or_default(),
+                ],
+                [0, value, 0],
+            );
+            let end = 2 + usize::from(handoff.is_some());
             let start = usize::from(copied.is_none());
-            let command = target.as_ref().map(|t| t.command);
+            let commands = [
+                target.as_ref().map(|t| t.command).unwrap_or_default(),
+                handoff.map(|h| h.0).unwrap_or_default(),
+            ];
             let acquired = target.as_ref().map(|t| (t.acquired, 0));
             with_waits(waits, [acquired, self.source], |request, wait_values| {
                 let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
                     .wait_semaphore_values(wait_values)
-                    .signal_semaphore_values(&values[start..]);
+                    .signal_semaphore_values(&values[start..end]);
                 let request = request
-                    .command_buffers(command.as_slice())
-                    .signal_semaphores(&signals[start..])
+                    .command_buffers(&commands[start..end - 1])
+                    .signal_semaphores(&signals[start..end])
                     .push_next(&mut timeline);
                 let submit = pool.commands.submit;
                 // SAFETY: all submitted arrays remain live through the lower

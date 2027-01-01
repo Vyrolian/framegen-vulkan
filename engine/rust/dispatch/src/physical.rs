@@ -557,6 +557,7 @@ mod tests {
     #[test]
     fn attached_requires_physical_12_and_checks_fp16_independently() {
         let parent = Instance {
+            callbacks: None,
             handle: vk::Instance::from_raw(1),
             get_proc: resolve,
         };
@@ -579,6 +580,7 @@ mod tests {
     #[test]
     fn version_one_clients_only_request_enabled_extension_aliases() {
         let parent = Instance {
+            callbacks: None,
             handle: vk::Instance::from_raw(1),
             get_proc: resolve,
         };
@@ -622,6 +624,7 @@ mod tests {
     #[test]
     fn uses_the_owning_instance_and_optional_khr_aliases() {
         let mut parent = Instance {
+            callbacks: None,
             handle: vk::Instance::null(),
             get_proc: resolve,
         };

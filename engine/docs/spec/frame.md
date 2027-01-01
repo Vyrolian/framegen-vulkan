@@ -95,7 +95,7 @@ In FIFO nothing is lost this way, since the worker [waits for every batch](outpu
 
 ## Submit the source
 
-All submissions of this section go to the game's own queue, inside its present call. That keeps the order of the game's work without any extra semaphore and leaves the private queue to the worker.
+Normally these submissions go to the game's own queue, inside its present call. With a [separate presentation device](swapchain.md#separate-presentation-device), the same producer submits to that device's graphics queue between two semaphore handoffs. The game still supplies the queue used to track latency, and only the game device consumes its waits and signals its fence.
 
 **The source image.** The game draws into images that the layer owns. A job for the presented image comes from the image ring. If the present has no wait semaphores, the layer first submits an empty batch that signals a binary semaphore of its own (the *bridge*), so that everything after it can wait on the game's earlier work. Each source image has one bridge, with a fence that is waited for before it is used again.
 

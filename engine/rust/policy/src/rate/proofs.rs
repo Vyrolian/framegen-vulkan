@@ -33,6 +33,7 @@ fn profile(target: u32, cap: u32) -> Profile<'static> {
             output: Mode::Auto,
             compatibility: false,
             buffer_copy: None,
+            isolate_output: true,
             tuning: crate::tuning::Tuning::DEFAULT,
             copy_queue: CopyMode::Auto,
         },

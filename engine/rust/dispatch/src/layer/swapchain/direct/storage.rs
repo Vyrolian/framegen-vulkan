@@ -204,7 +204,7 @@ impl Storage {
         state: &State,
         handle: vk::SwapchainKHR,
         app: &vk::SwapchainCreateInfoKHR<'_>,
-        count: u32,
+        pool: &mut Arc<Pool>,
     ) -> Result<()> {
         let device = &factory.device;
         if factory.split().is_some() {
@@ -248,7 +248,18 @@ impl Storage {
                 pending: false,
             });
         }
-        self.source_images(factory, app, count)?;
+        if let Some(display) = &factory.display {
+            let families = source_families(factory.split(), &factory.application_families)?
+                .ok_or(UNSUPPORTED)?;
+            let images =
+                display.images(factory, app, &families, pool.count(), &mut self.handles)?;
+            self.sources = images.sources.iter().map(|s| s.output.image).collect();
+            Arc::get_mut(pool)
+                .expect("pool is private before publication")
+                .crossing = Some(images);
+        } else {
+            self.source_images(factory, app, pool.count())?;
+        }
         if let Some(setup) = &factory.backend {
             self.overlap = setup.measure.then(generation::Overlap::default);
             let color =
@@ -315,12 +326,16 @@ impl Storage {
         // SAFETY: the driver just created this swapchain. The array holds the
         // count that it is given.
         let lower = unsafe {
-            (state.enumerate)(device.handle(), handle, &mut count, ptr::null_mut()).result()?;
+            let enumerate = factory
+                .display
+                .as_ref()
+                .map_or(state.enumerate, |d| d.wsi.get_swapchain_images_khr);
+            enumerate(device.handle(), handle, &mut count, ptr::null_mut()).result()?;
             if count < app.min_image_count || count > 64 {
                 return Err(UNSUPPORTED);
             }
             let mut lower = vec![vk::Image::null(); count as usize];
-            (state.enumerate)(device.handle(), handle, &mut count, lower.as_mut_ptr()).result()?;
+            enumerate(device.handle(), handle, &mut count, lower.as_mut_ptr()).result()?;
             lower
         };
         if lower.len() != count as usize || lower.contains(&vk::Image::null()) {

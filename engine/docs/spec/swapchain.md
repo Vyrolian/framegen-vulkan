@@ -84,11 +84,11 @@ Copies go [ahead of their slot](output.md#copy-and-present) with every kind of s
 
 | Route | Generation | Copies | Presents from |
 | --- | --- | --- | --- |
-| `compute-wsi` | The game's graphics queue | Private copy queue on proprietary NVIDIA or supported Mesa drivers when available, otherwise private compute queue. Real frames on the game's graphics queue if the [profile](configuration.md#fixed-at-the-start) asks for it | Private compute queue |
+| `compute-wsi` | Graphics queue on the game or [presentation device](#separate-presentation-device) | Private copy queue on proprietary NVIDIA or supported Mesa drivers when available, otherwise private compute queue. Real frames on the game's graphics queue if the [profile](configuration.md#fixed-at-the-start) asks for it | Private compute queue |
 | `dmabuf` | The game's graphics queue | Private compute queue | Wayland commit or X11 present by the layer |
 | `graphics-wsi` | The game's graphics queue | Private graphics queue | Private graphics queue |
 
-Generation always runs on the game's graphics queue, right behind the frame that it needs. On a compute queue it would share the GPU with the game's next frame and finish late: on an RTX 4060 Laptop GPU by 1 to 2 ms with a GPU that is about 60% busy, and by 7 to 10 ms with a full one.
+Generation runs on a graphics queue, ordered immediately after the game frame that it needs. On a compute queue it would share the GPU with the game's next frame and finish late: on an RTX 4060 Laptop GPU by 1 to 2 ms with a GPU that is about 60% busy, and by 7 to 10 ms with a full one.
 
 The compute route lets an output leave while the graphics queue is busy with the game's next frame. That is why it comes first. `graphics-wsi` is close to it. Its copies can wait up to about 1 ms for a busy graphics queue. It uses the same worker, timelines and image sets as the compute route, with the private graphics queue in the compute queue's place. Only one queue family takes part, so nothing is shared between families, and the copies need no buffer and no conversion before them. The measurements below used the buffered NVIDIA compute path.
 
@@ -111,6 +111,16 @@ The choice, in order, where *copyable* means that a separate compute queue exist
 5. `graphics-wsi`.
 
 The last one needs a private graphics queue. If the game left none free, which is the usual case on AMD and Intel with their single graphics queue, a swapchain of any accepted format uses `compute-wsi` where the driver advertises it, even if the profile's `output_route` prefers another output. Only `FGVK_COMPUTE_PRESENT=0` forbids that. Otherwise the swapchain stays native.
+
+### Separate presentation device
+
+On RADV, unrelated work submitted while a swapchain image is acquired can leave a pending implicit fence on that image. A compositor checking the buffer's readability can then miss a ready frame. With `isolate_output` enabled, a Wayland compute WSI route with a Sleet-capable device and Auto, Compute or Transfer copies tries a second logical device on the same physical GPU. Graphics copies, DMA-BUF output, explicit application allocators and other drivers retain their original device. The switch is per GPU and applies at startup.
+
+The loader creates the device below the layer. The display device has its own graphics queue for generation and format conversion, a compute queue for presentation and the selected transfer queue if applicable. These queues do not change the game's advertised queue counts. The existing worker, generation provider, presentation IDs, FIFO timing, waits and diagnostics use the selected factory. The display device owns the lower swapchain and handles its queries, timed presents, releases and destruction. A replacement can reuse its predecessor's device. No old handle is passed to another logical device. Missing capabilities or a rejected setup fall back to the game device when creation can be retried.
+
+Each game image has one dedicated allocation with a matching image on the display device. The devices share the allocation and three binary semaphores via opaque file descriptors. The game releases the image after the application's waits. The display graphics queue acquires it, runs generation and signals the game's queue before the next game submission can execute. A separate signal and ownership release accompany the last source read, including a history-only release. The game's private queue waits for this signal on reacquisition and transfers ownership back before signaling the application. An unpresented acquisition released by the game needs no second ownership transfer. Per-image timeline values cover the game's submissions during retirement.
+
+The producer waits for the worker to hand off the preceding batch before it submits the next generation on this device. This keeps the following generation off the previous batch's implicit fences. There is no wait for a compositor timestamp or physical scanout.
 
 ### DMA-BUF route
 

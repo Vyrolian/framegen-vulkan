@@ -751,9 +751,9 @@ impl Scheduled {
             self.producer = Some(Box::new(producer));
         }
         self.group = Some(Box::new(Group {
+            acquire: direct.owner.acquire_fn(state),
+            present: direct.owner.present_fn(state),
             direct,
-            acquire: state.acquire,
-            present: state.lower.present,
             handle,
             jobs: std::array::from_fn(|_| None),
             source: None,

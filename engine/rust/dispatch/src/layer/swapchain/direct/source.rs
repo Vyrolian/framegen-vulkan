@@ -83,6 +83,22 @@ impl Direct {
             Ok(mut metadata) => metadata.take_fence(),
             Err(invalid) => return invalid,
         };
+        if let Some(link) = &self.pool.crossing {
+            // A rejected source stays on the application device. No ownership
+            // was transferred and the chain is about to retire.
+            let submit = link.game.fp_v1_0().queue_submit;
+            let result = crate::transport::with_waits(call.waits, [None; 2], |info, _| {
+                // SAFETY: all wait semaphores, the fence and queue are the caller's.
+                crate::transport::retry_allocation(|| unsafe {
+                    submit(call.queue, 1, &info, fence)
+                })
+            });
+            if result == Status::SUCCESS {
+                call.hand_off();
+                return self.stop(error);
+            }
+            return self.stop(result);
+        }
         let (job, bridge) = match self.take_source(&call) {
             Ok(source) => source,
             Err(invalid) => return invalid,

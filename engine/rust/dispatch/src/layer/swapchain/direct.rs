@@ -9,6 +9,7 @@ mod entry;
 pub(super) use entry::Route;
 mod factory;
 mod first;
+pub(super) mod isolation;
 pub(super) use factory::Factory;
 mod generation;
 mod gpu;

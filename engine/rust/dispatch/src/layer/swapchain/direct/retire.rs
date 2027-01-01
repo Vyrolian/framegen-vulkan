@@ -98,7 +98,10 @@ impl Direct {
         let d = &owner.device;
         // SAFETY: the mapping is unpublished and the worker joined.
         let idle = unsafe { owner.private.private_idle(d.fp_v1_0().queue_wait_idle) };
-        self.end(idle, state.release_images(), handle)?;
+        if let Some(crossing) = &self.pool.crossing {
+            crossing.drain()?;
+        }
+        self.end(idle, owner.release_fn(state), handle)?;
         drop(self.registration);
         // SAFETY: the checks above proved that all work is complete, or the
         // device is lost and runs none.
