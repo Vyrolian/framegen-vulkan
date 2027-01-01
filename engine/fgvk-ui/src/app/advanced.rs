@@ -217,7 +217,7 @@ impl App {
         }
         let mut tuning = options.tuning;
         ui.push_id(gpu, |ui| {
-            manual_pacing(ui, &mut tuning, encode, |ui, tuning| {
+            manual_pacing(ui, &mut tuning, encode, !copies, |ui, tuning| {
                 self.copy_settings(ui, settings, gpu, tuning);
             });
         });
@@ -282,28 +282,57 @@ fn manual_pacing(
     ui: &mut Ui,
     t: &mut Tuning,
     encode: bool,
+    direct: bool,
     copy: impl FnOnce(&mut Ui, &mut Tuning),
 ) {
     ui.add_space(6.);
     ui.separator();
     section(ui, "Manual pacing");
+    let mut defaults = Tuning::DEFAULT;
+    let saved = *t;
     copy(ui, t);
-    rules::controls(ui, t, encode);
+    if !direct {
+        rules::keep_images(t, &saved);
+        rules::keep_images(&mut defaults, &saved);
+    }
+    rules::controls(ui, t, encode, direct);
     if ui
         .add_enabled(
-            *t != Tuning::DEFAULT,
+            *t != defaults,
             egui::Button::new("Reset pacing to defaults"),
         )
         .on_hover_text("Reset pacing for this GPU. Queue and copy settings stay the same.")
         .clicked()
     {
-        *t = Tuning::DEFAULT;
+        *t = defaults;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_mode_keeps_direct_counts_when_importing_pacing() {
+        use crate::tuning::Rule::*;
+        let ctx = egui::Context::default();
+        let mut tuning = Tuning::DEFAULT;
+        tuning.rules.set(TotalTransfer, 9);
+        tuning.rules.set(ReservedEncode, 5);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            manual_pacing(ui, &mut tuning, true, false, |_, t| {
+                *t = Tuning::DEFAULT;
+                t.cadence_history = 12;
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(tuning.rules[TotalTransfer], 9);
+        assert_eq!(tuning.rules[ReservedEncode], 5);
+        assert_eq!(tuning.cadence_history, 12);
+        assert!(!out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().starts_with("Display images"))
+        }));
+    }
+
     #[test]
     fn supported_options_fit_the_default_and_narrow_widths() {
         for width in [340., 500.] {
@@ -327,7 +356,7 @@ mod tests {
                     heading(ui, "Frame copy queue", Some("Encode"), true);
                     copy_options(ui, &mut queue, encode);
                     output_options(ui, &mut output);
-                    manual_pacing(ui, &mut t, encode, |_, _| {});
+                    manual_pacing(ui, &mut t, encode, !copies, |_, _| {});
                     assert_eq!(t, Tuning::DEFAULT);
                 });
                 // The headless test has no GPU to receive the font atlas.
@@ -346,6 +375,7 @@ mod tests {
                     .collect();
                 let position = |name| labels.iter().position(|&s| s == name).unwrap();
                 assert!(position("Direct") < position("Copy"));
+                assert!(labels.contains(&"Display images"));
                 assert!(labels.contains(&"Fixed spacing"));
                 for title in [
                     "Target FPS · simulation",

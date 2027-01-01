@@ -130,11 +130,13 @@ The timing controls preserve image ownership, synchronization waits, application
 
 ### Display images
 
-Type a **Total** of 2–64 display images for each copy queue. Transfer, Compute and Encode default to 7, Graphics to 8. Clearing a field restores its numeric default. **Reserved** sets how many of that total are for Direct generation, from 0 to 6, with a default of 3. For example, 8 total and 3 reserved leaves 5 for everything else. Zero reserves none and uses copies for generated frames. Copy mode keeps the requested total but never reserves generated images.
+Select **Direct** under **Generated frames** to edit display images. **Copy** keeps these values saved for Direct and ignores them when creating the swapchain.
+
+Type a **Total** of 2–64 display images for each copy queue. Transfer, Compute and Encode default to 7, Graphics to 8. Clearing a field restores its numeric default. **Reserved** sets how many of that total are for Direct generation, from 0 to 6, with a default of 3. For example, 8 total and 3 reserved leaves 5 for everything else. Zero disables Direct on that queue and ignores its total.
 
 The game's own image count stays unchanged. The renderer respects the game and surface minimums and the lowest advertised maximum across presentation modes. A zero maximum leaves the renderer's 64-image limit in effect. The driver may supply more than requested. Reservations shrink if necessary to leave room for presentation. Real frames on the game's graphics queue use separate slots from the remaining capacity. More images consume memory and can increase latency.
 
-The queue selected at swapchain creation determines the pair, including after a route fallback. Native presentation and DMA-BUF are unaffected. **Copy from another GPU** and **Reset pacing to defaults** include these counts.
+The queue selected at swapchain creation determines the pair, including after a route fallback. Native presentation and DMA-BUF are unaffected. **Copy from another GPU** and **Reset pacing to defaults** include these counts only when the destination GPU uses Direct.
 
 | Copy queue | Total | Reserved for generated frames |
 | --- | --- | --- |

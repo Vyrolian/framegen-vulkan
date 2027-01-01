@@ -585,18 +585,6 @@ impl Factory {
         }
     }
 
-    pub(in crate::layer::swapchain) fn worker_images(
-        &self,
-        lower: &vk::SwapchainCreateInfoKHR<'_>,
-        modes: &[vk::PresentModeKHR],
-    ) -> u32 {
-        if self.transport().is_some() || !self.independent {
-            return 0;
-        }
-        self.support
-            .worker_images(lower, modes, self.image_settings(false))
-    }
-
     /// The reservation budget belongs to the lower swapchain.
     /// Always keep the original virtual image count and source usage.
     pub(in crate::layer::swapchain) fn first_request(

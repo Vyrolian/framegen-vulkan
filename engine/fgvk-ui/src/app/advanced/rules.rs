@@ -457,12 +457,20 @@ fn display_images(ui: &mut Ui, rules: &mut Rules, members: &[Rule]) {
         });
 }
 
-pub(super) fn controls(ui: &mut Ui, t: &mut Tuning, encode: bool) {
+pub(super) fn keep_images(t: &mut Tuning, saved: &Tuning) {
+    for &rule in QUEUES {
+        t.rules.set(rule, saved.rules[rule]);
+    }
+}
+
+pub(super) fn controls(ui: &mut Ui, t: &mut Tuning, encode: bool, direct: bool) {
     super::hint(
         ui,
         "Hover for details. Changes apply on restart. Each Reset restores one setting.",
     );
-    group(ui, t, IMAGES, image_rules(encode), false);
+    if direct {
+        group(ui, t, IMAGES, image_rules(encode), false);
+    }
     for &(title, members) in GROUPS {
         group(ui, t, title, members, false);
     }

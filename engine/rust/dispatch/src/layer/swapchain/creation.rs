@@ -320,18 +320,6 @@ pub(super) unsafe extern "system" fn create(
                     adjusted.min_image_count = ahead.count;
                     adjusted.image_usage = ahead.usage;
                     ahead.extra
-                } else if let (Ok(Some((_, modes))), Some(factory), false) =
-                    (&prepared, &factory, retry_base)
-                {
-                    let extra = factory.worker_images(&adjusted, modes);
-                    adjusted.min_image_count += extra;
-                    if extra != 0 {
-                        log!(
-                            "framegen-vulkan: display images requested={} generated_reserved=0",
-                            adjusted.min_image_count
-                        );
-                    }
-                    extra
                 } else {
                     0
                 };

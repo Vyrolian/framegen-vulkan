@@ -24,7 +24,9 @@ impl DisplayImages {
     fn count(self, requested: u32, minimum: u32, maximum: u32, uses: Uses) -> (u32, usize) {
         let wanted = u32::from(uses.draws) * self.generated + u32::from(uses.places) * 3;
         let own = requested.max(minimum);
-        let total = if self.total == 0 {
+        // A real-only booking on Graphics keeps its automatic budget even if
+        // Direct has saved overrides or fell back during creation.
+        let total = if !uses.draws || self.total == 0 {
             own.saturating_add(wanted).min(8)
         } else {
             self.total
@@ -362,25 +364,6 @@ impl Queries {
         Some((minimum, maximum))
     }
 
-    pub(super) fn worker_images(
-        &self,
-        lower: &vk::SwapchainCreateInfoKHR<'_>,
-        modes: &[vk::PresentModeKHR],
-        settings: DisplayImages,
-    ) -> u32 {
-        let base = lower.min_image_count;
-        if settings.total <= base {
-            return 0;
-        }
-        let used = self
-            .output_mode_override(lower)
-            .unwrap_or(lower.present_mode);
-        self.image_limits(lower, modes, used, lower.image_usage)
-            .map_or(0, |(min, max)| {
-                settings.count(base, min, max, Uses::default()).0 - base
-            })
-    }
-
     /// Validate the complete lower request. The game still uses the original
     /// usage and count. Leave room for the worker in every permitted mode.
     pub(super) fn ahead(
@@ -704,7 +687,7 @@ mod tests {
             generated: 3,
         };
         assert_eq!(manual.count(4, 3, 8, direct), (8, 3));
-        assert_eq!(manual.count(4, 3, 8, Uses::default()), (8, 0));
+        assert_eq!(manual.count(4, 3, 8, Uses::default()), (4, 0));
         assert_eq!(manual.count(4, 3, 5, direct), (5, 2));
         for minimum in 1..=8 {
             for base in minimum.max(2)..=8 {
@@ -716,6 +699,22 @@ mod tests {
                         assert_eq!(slots as u32, generated.min(count - minimum.max(2)));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_ignores_saved_direct_counts_even_when_graphics_places_reals() {
+        let graphics = Uses {
+            draws: false,
+            places: true,
+        };
+        for total in [2, 4, 7, 9, 64] {
+            for generated in [0, 3, 6] {
+                let saved = DisplayImages { total, generated };
+                assert_eq!(saved.count(4, 3, 64, Uses::default()), (4, 0));
+                assert_eq!(saved.count(4, 3, 64, graphics), (7, 3));
+                assert_eq!(saved.count(4, 3, 5, graphics), (5, 2));
             }
         }
     }
