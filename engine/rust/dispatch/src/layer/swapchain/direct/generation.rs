@@ -85,11 +85,17 @@ impl Setup {
             .map_or(FirstDraw::Disabled, Profiles::first_draw)
     }
 
+    pub(super) fn requested_copy(&self) -> CopyMode {
+        self.profiles
+            .as_ref()
+            .map(Profiles::copy_queue)
+            .unwrap_or_default()
+    }
+
     /// Real frames are copied on the game's queue, into images that are held
     /// for them. This works with every model and in compatibility mode.
     pub(super) fn places_real(&self) -> bool {
-        let mode = self.profiles.as_ref().map(Profiles::copy_queue);
-        self.capacity > 0 && mode == Some(CopyMode::Graphics)
+        self.capacity > 0 && self.requested_copy() == CopyMode::Graphics
     }
 
     pub(super) fn live(&self) -> bool {

@@ -30,6 +30,8 @@ fn creation_error(error: Status) -> Status {
 /// One try at the lower swapchain. A rejected route is not tried again.
 struct Attempt {
     allow: Allow,
+    /// Retry this route once without optional, unreserved images.
+    retry_base: bool,
     timed: bool,
     /// Images for drawing directly, on top of the application's count.
     first: bool,
@@ -56,6 +58,28 @@ struct Tried {
 }
 
 impl Attempt {
+    fn without_spares(&mut self, extra: u32, error: Status) -> bool {
+        if extra == 0
+            || !matches!(
+                error,
+                Status::ERROR_INITIALIZATION_FAILED
+                    | Status::ERROR_FORMAT_NOT_SUPPORTED
+                    | Status::ERROR_FEATURE_NOT_PRESENT
+                    | Status::ERROR_COMPRESSION_EXHAUSTED_EXT
+                    | Status::ERROR_OUT_OF_DEVICE_MEMORY
+                    | Status::ERROR_OUT_OF_HOST_MEMORY
+            )
+        {
+            return false;
+        }
+        self.old = vk::SwapchainKHR::null();
+        self.retry_base = true;
+        log!(
+            "framegen-vulkan: extra display images rejected ({error:?}), retrying automatic count"
+        );
+        true
+    }
+
     /// Whether to try again after the driver refused the request. Each time one
     /// thing is left out, the route last. Only the failed call may name the old
     /// swapchain, because it has retired it.
@@ -256,6 +280,7 @@ pub(super) unsafe extern "system" fn create(
             }
             let mut attempt = Attempt {
                 allow: Allow::new(state.output),
+                retry_base: false,
                 timed: true,
                 first: true,
                 packed: true,
@@ -282,7 +307,7 @@ pub(super) unsafe extern "system" fn create(
                         return creation_error(error);
                     }
                 }
-                let first = match (&prepared, &factory) {
+                let mut first = match (&prepared, &factory) {
                     (Ok(Some((_, modes))), Some(factory)) if attempt.first => {
                         factory.first_request(state, app, modes, attempt.packed)
                     }
@@ -293,6 +318,26 @@ pub(super) unsafe extern "system" fn create(
                 if let Some(ahead) = first {
                     adjusted.min_image_count = ahead.count;
                     adjusted.image_usage = ahead.usage;
+                }
+                // A route change can select a different queue and allowance.
+                // Keep the reservation count from the original plan.
+                let extra = match (&prepared, &factory, std::mem::take(&mut attempt.retry_base)) {
+                    (Ok(Some((_, modes))), Some(factory), false) => factory.extra_images(
+                        &adjusted,
+                        modes,
+                        first.is_some_and(|ahead| ahead.uses.places),
+                    ),
+                    _ => 0,
+                };
+                if extra != 0 {
+                    adjusted.min_image_count += extra;
+                    if let Some(ahead) = &mut first {
+                        ahead.count = adjusted.min_image_count;
+                    }
+                    log!(
+                        "framegen-vulkan: extra display images={extra} requested={}",
+                        adjusted.min_image_count
+                    );
                 }
                 let stage = factory
                     .as_ref()
@@ -324,7 +369,9 @@ pub(super) unsafe extern "system" fn create(
                         direct,
                         unadvertised,
                     };
-                    if attempt.refused(result, &tried, fresh) {
+                    if attempt.without_spares(extra, result)
+                        || attempt.refused(result, &tried, fresh)
+                    {
                         continue;
                     }
                     return result;
@@ -357,7 +404,8 @@ pub(super) unsafe extern "system" fn create(
                 output.write(vk::SwapchainKHR::null());
                 let launcher = LAUNCHER.get().is_some();
                 let managed = launcher && factory.is_some();
-                if !attempt.next(error, direct, false)
+                if !attempt.without_spares(extra, error)
+                    && !attempt.next(error, direct, false)
                     && !attempt.smaller(error, first.is_some(), managed)
                 {
                     return creation_error(error);
@@ -376,6 +424,7 @@ pub(super) unsafe extern "system" fn create(
 fn a_swapchain_that_does_not_fit_gets_smaller_until_it_is_native() {
     use Status as S;
     let start = || Attempt {
+        retry_base: false,
         packed: true,
         allow: Allow::new(Default::default()),
         timed: true,
@@ -411,6 +460,7 @@ fn a_swapchain_that_does_not_fit_gets_smaller_until_it_is_native() {
 fn a_refused_request_leaves_out_one_thing_at_a_time_and_the_route_last() {
     use Status as S;
     let mut attempt = Attempt {
+        retry_base: false,
         packed: true,
         allow: Allow::new(Default::default()),
         timed: true,
@@ -429,6 +479,14 @@ fn a_refused_request_leaves_out_one_thing_at_a_time_and_the_route_last() {
     };
     attempt.allow.separate_copy = true;
     attempt.allow.compute = true;
+    for error in [S::ERROR_DEVICE_LOST, S::ERROR_SURFACE_LOST_KHR] {
+        assert!(!attempt.without_spares(1, error));
+    }
+    assert!(attempt.without_spares(1, S::ERROR_OUT_OF_DEVICE_MEMORY));
+    assert!(std::mem::take(&mut attempt.retry_base));
+    assert_eq!(attempt.old, vk::SwapchainKHR::null());
+    assert!(attempt.packed && attempt.allow.separate_copy && attempt.first && attempt.timed);
+    assert!(!attempt.without_spares(0, S::ERROR_OUT_OF_DEVICE_MEMORY));
     // Losing optional HDR storage must not lose transfers or reservations.
     assert!(attempt.refused(S::ERROR_FORMAT_NOT_SUPPORTED, &left(&attempt), || panic!()));
     assert_eq!(attempt.old, vk::SwapchainKHR::null());

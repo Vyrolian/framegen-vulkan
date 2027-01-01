@@ -126,7 +126,20 @@ If an older file has no global settings for these controls, the default profile 
 
 Use **Global settings → Manual pacing** to tune the selected GPU. These keys belong in the same table as the output settings. All keys below are integers. The window shows times, percentages and fractions in their usual units. An absent, invalid or out-of-range value uses the factory setting for that key. The changes take effect at the next launch. A single Reset restores one value. **Reset pacing to defaults** also restores the frame and wake histories, wake switches and driver headroom, leaving rendering and queue choices alone. Target FPS has separate groups for simulation, rate selection, source timing and output timing. A manual divisor disables confirmation. Cap tolerance remains available for source timing.
 
-These settings affect timing decisions only. Image ownership, synchronization waits, application timeouts, pause handling, queue capacity and the bounds on delay and correction remain in force. The documented pacing algorithms describe the default values.
+The timing controls preserve image ownership, synchronization waits, application timeouts, pause handling and the bounds on delay and correction. The documented pacing algorithms describe the default values.
+
+### Display images
+
+Each GPU has a separate allowance for each copy queue. **Auto** (0) uses the normal display image count. **+1** through **+6** request additional unreserved images on Vulkan output. For example, with four game images and three Direct reservations, **+1** requests eight display images and keeps the same three reservations. FGVK limits the request to eight images and the surface's supported count. More images may reduce acquisition waits, but can use more memory and increase latency. They cannot resolve a GPU fence delay.
+
+The queue selected at swapchain creation determines which value applies, including after a fallback. The game keeps its own image count. Native presentation and DMA-BUF are unaffected. **Copy from another GPU** and **Reset pacing to defaults** include these allowances.
+
+| Key | Default | Range | Applies to |
+| --- | ---: | --- | --- |
+| `pacing_extra_images_transfer` | 0 | 0–6 | Transfer copies |
+| `pacing_extra_images_compute` | 0 | 0–6 | Compute copies, including fallback from another queue |
+| `pacing_extra_images_graphics` | 0 | 0–6 | Graphics output or real frames placed on the game's graphics queue |
+| `pacing_extra_images_encode` | 0 | 0–6 | NVIDIA Encode copies on supported GPUs |
 
 ### Fixed spacing
 

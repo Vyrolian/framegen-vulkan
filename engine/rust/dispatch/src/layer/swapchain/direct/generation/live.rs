@@ -159,15 +159,7 @@ impl Profiles {
             Output::Graphics
         };
         let requested = self.copy_queue();
-        let copies = if output == Output::Graphics || factory.uses.places {
-            CopyMode::Graphics
-        } else if !factory.families.separate_copy() {
-            CopyMode::Compute
-        } else if factory.support.proprietary_nvidia() && requested != CopyMode::Transfer {
-            CopyMode::Encode
-        } else {
-            CopyMode::Transfer
-        };
+        let copies = factory.copy_mode(requested, factory.uses.places);
         let output_auto = options.output == Output::Auto
             && std::env::var_os("FGVK_COMPUTE_PRESENT").is_none()
             && std::env::var_os("FGVK_DMABUF").is_none();

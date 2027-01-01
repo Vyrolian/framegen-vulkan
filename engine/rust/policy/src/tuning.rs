@@ -130,6 +130,10 @@ rules! {
     Calm => ("pacing_delay_memory", 0, 3, 3),
     Reserve => ("pacing_delay_reserve", 0, 32, 4),
     RecoveryLimit => ("pacing_recovery_limit", 0, 50, 10),
+    ExtraTransfer => ("pacing_extra_images_transfer", 0, 6, 0),
+    ExtraCompute => ("pacing_extra_images_compute", 0, 6, 0),
+    ExtraGraphics => ("pacing_extra_images_graphics", 0, 6, 0),
+    ExtraEncode => ("pacing_extra_images_encode", 0, 6, 0),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -294,24 +294,15 @@ impl Queries {
                 .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
     }
 
-    /// Validate the complete lower request. The game still uses the original
-    /// usage and count. Leave room for the worker in every permitted mode.
-    pub(super) fn ahead(
+    /// Bounds shared by direct reservations and optional unreserved images.
+    fn image_limits(
         &self,
         app: &vk::SwapchainCreateInfoKHR<'_>,
         modes: &[vk::PresentModeKHR],
         used: vk::PresentModeKHR,
-        uses: Uses,
-        packed: bool,
-    ) -> Option<Ahead> {
+        usage: Usage,
+    ) -> Option<(u32, u32)> {
         let count = app.min_image_count;
-        let usage = if packed {
-            app.image_usage | Usage::TRANSFER_DST | Usage::STORAGE
-        } else if uses.draws {
-            first_image_usage(app.image_format, app.image_usage)?
-        } else {
-            app.image_usage | Usage::TRANSFER_DST
-        };
         let mut caps = vk::SurfaceCapabilitiesKHR::default();
         // SAFETY: the application owns the live surface during creation.
         unsafe { (self.surface)(self.physical, app.surface, &mut caps) }
@@ -344,6 +335,44 @@ impl Queries {
             minimum = minimum.max(caps.surface_capabilities.min_image_count);
             maximum = maximum.min(image_limit(caps.surface_capabilities.max_image_count));
         }
+        Some((minimum, maximum))
+    }
+
+    pub(super) fn extra_images(
+        &self,
+        lower: &vk::SwapchainCreateInfoKHR<'_>,
+        modes: &[vk::PresentModeKHR],
+        extra: u8,
+    ) -> u32 {
+        if extra == 0 {
+            return 0;
+        }
+        let used = self
+            .output_mode_override(lower)
+            .unwrap_or(lower.present_mode);
+        self.image_limits(lower, modes, used, lower.image_usage)
+            .map_or(0, |(_, max)| spare_count(lower.min_image_count, max, extra))
+    }
+
+    /// Validate the complete lower request. The game still uses the original
+    /// usage and count. Leave room for the worker in every permitted mode.
+    pub(super) fn ahead(
+        &self,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+        modes: &[vk::PresentModeKHR],
+        used: vk::PresentModeKHR,
+        uses: Uses,
+        packed: bool,
+    ) -> Option<Ahead> {
+        let count = app.min_image_count;
+        let usage = if packed {
+            app.image_usage | Usage::TRANSFER_DST | Usage::STORAGE
+        } else if uses.draws {
+            first_image_usage(app.image_format, app.image_usage)?
+        } else {
+            app.image_usage | Usage::TRANSFER_DST
+        };
+        let (minimum, maximum) = self.image_limits(app, modes, used, usage)?;
 
         // Mutable swapchains have EXTENDED_USAGE, so also check the exact
         // destination format. A compatible view alone is insufficient.
@@ -476,6 +505,10 @@ fn image_limit(maximum: u32) -> u32 {
     } else {
         maximum
     }
+}
+
+fn spare_count(base: u32, maximum: u32, extra: u8) -> u32 {
+    u32::from(extra).min(maximum.min(8).saturating_sub(base))
 }
 
 /// How many images the display's swapchain gets, and how many of them are held
@@ -620,6 +653,23 @@ mod tests {
                         assert!(reserved as u32 <= count - minimum);
                         assert!(reserved as u32 <= count - 2);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spare_display_images_only_use_the_remaining_capacity() {
+        let (base, slots) = direct_count(4, 3, 8, 1);
+        assert_eq!((base + spare_count(base, 8, 1), slots), (8, 3));
+        assert_eq!(spare_count(base, 7, 1), 0);
+        assert_eq!(spare_count(4, image_limit(0), 6), 4);
+        assert_eq!(spare_count(4, 6, 6), 2);
+        for base in 2..=8 {
+            for max in base..=10 {
+                for extra in 0..=6 {
+                    let added = spare_count(base, max, extra);
+                    assert_eq!(base + added, (base + u32::from(extra)).min(max).min(8));
                 }
             }
         }

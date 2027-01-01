@@ -216,7 +216,7 @@ impl App {
             self.report(result);
         }
         let mut tuning = options.tuning;
-        manual_pacing(ui, &mut tuning, |ui, tuning| {
+        manual_pacing(ui, &mut tuning, encode, |ui, tuning| {
             self.copy_settings(ui, settings, gpu, tuning);
         });
         if tuning != options.tuning {
@@ -276,12 +276,17 @@ fn generated_options(ui: &mut Ui, copies: &mut bool) {
     });
 }
 
-fn manual_pacing(ui: &mut Ui, t: &mut Tuning, copy: impl FnOnce(&mut Ui, &mut Tuning)) {
+fn manual_pacing(
+    ui: &mut Ui,
+    t: &mut Tuning,
+    encode: bool,
+    copy: impl FnOnce(&mut Ui, &mut Tuning),
+) {
     ui.add_space(6.);
     ui.separator();
     section(ui, "Manual pacing");
     copy(ui, t);
-    rules::controls(ui, t);
+    rules::controls(ui, t, encode);
     if ui
         .add_enabled(
             *t != Tuning::DEFAULT,
@@ -320,7 +325,7 @@ mod tests {
                     heading(ui, "Frame copy queue", Some("Encode"), true);
                     copy_options(ui, &mut queue, encode);
                     output_options(ui, &mut output);
-                    manual_pacing(ui, &mut t, |_, _| {});
+                    manual_pacing(ui, &mut t, encode, |_, _| {});
                     assert_eq!(t, Tuning::DEFAULT);
                 });
                 // The headless test has no GPU to receive the font atlas.

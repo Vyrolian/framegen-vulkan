@@ -12,6 +12,7 @@ use crate::{
     device::Created, feed::Feed, layout::Layouts, loader, private::Timeline, registry::Registry,
     transport::Commands, wsi,
 };
+use fgvk_policy::{profile::CopyMode, tuning::Rule};
 use std::{mem, ptr, sync::Mutex, time::Duration};
 
 // Surface-specific queue views share one logical device. Only device loss
@@ -204,6 +205,19 @@ impl Families {
         self.count == 3
     }
 
+    /// Use the actual route, including a failed separate queue or placement request.
+    fn copy_mode(&self, requested: CopyMode, places: bool, nvidia: bool) -> CopyMode {
+        if self.distinct().is_none() || places {
+            CopyMode::Graphics
+        } else if !self.separate_copy() {
+            CopyMode::Compute
+        } else if nvidia && requested != CopyMode::Transfer {
+            CopyMode::Encode
+        } else {
+            CopyMode::Transfer
+        }
+    }
+
     pub(super) fn generate(&self) -> u32 {
         self.indices[0]
     }
@@ -221,6 +235,25 @@ impl Families {
     pub(super) fn distinct(&self) -> Option<&[u32]> {
         (self.count > 1).then_some(&self.indices[..self.count])
     }
+}
+
+#[test]
+fn display_images_follow_the_effective_queue() {
+    use CopyMode::*;
+    let compute = Families::new(0, 1, true);
+    let separate = compute.copying_on(2);
+    for requested in [Auto, Transfer, Compute, Graphics, Encode] {
+        assert_eq!(compute.copy_mode(requested, false, true), Compute);
+        assert_eq!(compute.copy_mode(requested, true, false), Graphics);
+        assert_eq!(
+            Families::new(0, 0, true).copy_mode(requested, false, true),
+            Graphics
+        );
+    }
+    assert_eq!(separate.copy_mode(Auto, false, false), Transfer);
+    assert_eq!(separate.copy_mode(Auto, false, true), Encode);
+    assert_eq!(separate.copy_mode(Transfer, false, true), Transfer);
+    assert_eq!(separate.copy_mode(Encode, false, true), Encode);
 }
 
 #[derive(Clone)]
@@ -509,6 +542,39 @@ impl Factory {
 
     pub(in crate::layer::swapchain) fn transport(&self) -> Option<&Arc<dmabuf::Transport>> {
         self.claim.as_ref().map(|claim| &claim.transport)
+    }
+
+    pub(super) fn copy_mode(&self, requested: CopyMode, places: bool) -> CopyMode {
+        self.families.copy_mode(
+            requested,
+            places,
+            self.families.separate_copy() && self.support.proprietary_nvidia(),
+        )
+    }
+
+    /// Apply the user's allowance after deciding reservations. Neither the
+    /// game's images nor the number of images held ahead can grow here.
+    pub(in crate::layer::swapchain) fn extra_images(
+        &self,
+        lower: &vk::SwapchainCreateInfoKHR<'_>,
+        modes: &[vk::PresentModeKHR],
+        places: bool,
+    ) -> u32 {
+        if self.transport().is_some() || !self.independent || lower.min_image_count >= 8 {
+            return 0;
+        }
+        let Some(backend) = &self.backend else {
+            return 0;
+        };
+        let rules = backend.tuning().rules;
+        let rule = match self.copy_mode(backend.requested_copy(), places) {
+            CopyMode::Transfer => Rule::ExtraTransfer,
+            CopyMode::Compute => Rule::ExtraCompute,
+            CopyMode::Graphics => Rule::ExtraGraphics,
+            CopyMode::Encode => Rule::ExtraEncode,
+            CopyMode::Auto => return 0,
+        };
+        self.support.extra_images(lower, modes, rules[rule])
     }
 
     /// The reservation budget belongs to the lower swapchain.

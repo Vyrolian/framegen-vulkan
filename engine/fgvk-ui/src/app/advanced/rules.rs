@@ -7,6 +7,10 @@ use egui::Ui;
 
 fn description(rule: Rule) -> (&'static str, &'static str) {
     match rule {
+        ExtraTransfer => ("Transfer", "Extra display images when a dedicated transfer queue copies frames."),
+        ExtraCompute => ("Compute", "Extra display images for compute copies, including fallback from another queue."),
+        ExtraGraphics => ("Graphics", "Applies to graphics output and to real frames copied on the game's graphics queue."),
+        ExtraEncode => ("Encode", "Extra display images when NVIDIA's encode queue copies frames."),
         IntervalSource => ("Frame interval source", "G1 uses GPU timestamps from the first generated frame. Real uses GPU timestamps from the source copy before generation. Both work at fixed 2×–5×, including FIFO. The worker supplies timing if GPU timestamps are unavailable."),
         HitchFilter => ("Outlier threshold", "At 2×, a 12 ms median keeps samples up to 24 ms. Longer samples are excluded from the average. Frame intervals and present times are filtered separately. Off includes all samples."),
         Smooth => ("Early frame smoothing", "Hold early frames to absorb small timing changes. Off uses even spacing across the available time."),
@@ -54,6 +58,7 @@ fn frames(n: u8) -> String {
 
 fn label(rule: Rule, n: u8) -> String {
     if n == 0
+        && !QUEUES.contains(&rule)
         && !matches!(
             rule,
             IntervalSource
@@ -69,6 +74,8 @@ fn label(rule: Rule, n: u8) -> String {
         return "Off".into();
     }
     match rule {
+        ExtraTransfer | ExtraCompute | ExtraGraphics | ExtraEncode if n == 0 => "Auto".into(),
+        ExtraTransfer | ExtraCompute | ExtraGraphics | ExtraEncode => format!("+{n}"),
         IntervalSource => ["G1", "Real"][usize::from(n)].into(),
         Multiplier if n == 0 => "Auto".into(),
         Multiplier => format!("{}×", n + 1),
@@ -224,6 +231,8 @@ fn simulation(ui: &mut Ui, t: &mut Tuning) {
 const FIXED: &str = "Fixed spacing";
 const WAITS: &str = "Game waits";
 const SIMULATION: &str = "Target FPS · simulation";
+const IMAGES: &str = "Display images";
+const QUEUES: &[Rule] = &[ExtraTransfer, ExtraCompute, ExtraGraphics, ExtraEncode];
 const GROUPS: &[(&str, &[Rule])] = &[
     (
         FIXED,
@@ -325,6 +334,10 @@ fn group(ui: &mut Ui, t: &mut Tuning, title: &str, members: &[Rule], initially_o
         _ => 0,
     };
     header(title, changed(members) + extra, initially_open).show(ui, |ui| {
+        if title == IMAGES {
+            super::hint(ui, "Extra images for the active copy queue, up to 8 total. Auto keeps the usual count. Game images and Direct reservations stay the same.");
+            super::hint(ui, "More images can reduce waits but use memory and may add latency. Requires Vulkan output.");
+        }
         if title == FIXED {
             fixed(ui, t);
         }
@@ -347,11 +360,20 @@ fn group(ui: &mut Ui, t: &mut Tuning, title: &str, members: &[Rule], initially_o
     });
 }
 
-pub(super) fn controls(ui: &mut Ui, t: &mut Tuning) {
+fn image_rules(encode: bool) -> &'static [Rule] {
+    if encode {
+        QUEUES
+    } else {
+        &QUEUES[..3]
+    }
+}
+
+pub(super) fn controls(ui: &mut Ui, t: &mut Tuning, encode: bool) {
     super::hint(
         ui,
         "Hover for details. Changes apply on restart. Each Reset restores one setting.",
     );
+    group(ui, t, IMAGES, image_rules(encode), false);
     for &(title, members) in GROUPS {
         group(ui, t, title, members, false);
     }
@@ -423,6 +445,29 @@ mod tests {
     }
 
     #[test]
+    fn image_settings_are_independent_and_encode_requires_support() {
+        assert_eq!(
+            image_rules(false),
+            &[ExtraTransfer, ExtraCompute, ExtraGraphics]
+        );
+        assert_eq!(image_rules(true).last(), Some(&ExtraEncode));
+        let tuning = Tuning::read(
+            |_| None,
+            |key| match key {
+                "pacing_extra_images_transfer" => Some(1),
+                "pacing_extra_images_compute" => Some(2),
+                "pacing_extra_images_graphics" => Some(3),
+                "pacing_extra_images_encode" => Some(4),
+                _ => None,
+            },
+        );
+        for (i, &rule) in QUEUES.iter().enumerate() {
+            assert_eq!(label(rule, Rules::DEFAULT[rule]), "Auto");
+            assert_eq!(label(rule, tuning.rules[rule]), format!("+{}", i + 1));
+        }
+    }
+
+    #[test]
     fn all_settings_fit_once_with_the_groups_open() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, &crate::theme::current(&ctx));
@@ -449,6 +494,7 @@ mod tests {
             }
             let before = t;
             let mut output = ctx.run_ui(input, |ui| {
+                group(ui, &mut t, IMAGES, image_rules(true), true);
                 for &(title, members) in GROUPS {
                     group(ui, &mut t, title, members, true);
                 }
