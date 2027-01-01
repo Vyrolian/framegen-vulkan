@@ -20,9 +20,9 @@ const MODES: [&str; 4] = ["immediate", "mailbox", "fifo", "fifo_relaxed"];
 /// What a timing sample measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Timing {
-    Midpoint,
-    Spacing,
-    SubmitMidpoint,
+    RealError,
+    GeneratedError,
+    DisplaySpacing,
     SubmitSpacing,
     SubmitGap,
     SubmitDelay,
@@ -290,8 +290,33 @@ impl Raw {
             check_display_times(swapchain);
             let mut screen = Screen::default();
             let mut submitted = Screen::default();
+            let mut last_slot = None;
             for &((context, ordinal), output) in swapchain.iter() {
                 log.outputs.push((output.started, output.modes));
+                if ordinal == 0 || submitted.ordinal.and_then(|n| n.checked_add(1)) != Some(ordinal)
+                {
+                    last_slot = None;
+                }
+                if output.modes.generated {
+                    if ordinal != 0 && output.scheduled != 0 {
+                        log.add(
+                            Timing::GeneratedError,
+                            output.started,
+                            output.started.abs_diff(output.scheduled),
+                        );
+                    }
+                } else {
+                    if let Some((last, slot)) = submitted.real.zip(last_slot) {
+                        if output.started > last && output.scheduled > slot {
+                            log.add(
+                                Timing::RealError,
+                                output.started,
+                                (output.started - last).abs_diff(output.scheduled - slot),
+                            );
+                        }
+                    }
+                    last_slot = (ordinal != 0 && output.scheduled != 0).then_some(output.scheduled);
+                }
                 submitted.next(&mut log, ordinal, output.modes, Some(output.started), true);
                 let anti_lag = self
                     .anti_lag
@@ -479,14 +504,14 @@ impl Screen {
                     });
                     if ordered && !self.broken {
                         let steps = self.generated.len() as u64 + 1;
-                        let kind = match (submitted, steps) {
-                            (true, 2) => Timing::SubmitMidpoint,
-                            (true, _) => Timing::SubmitSpacing,
-                            (false, 2) => Timing::Midpoint,
-                            (false, _) => Timing::Spacing,
+                        let kind = if submitted {
+                            Timing::SubmitSpacing
+                        } else {
+                            Timing::DisplaySpacing
                         };
                         for (index, &t) in self.generated.iter().enumerate() {
-                            let target = gap * (index as u64 + 1) / steps;
+                            let target =
+                                (u128::from(gap) * (index as u128 + 1) / u128::from(steps)) as u64;
                             log.add(kind, at, (t - left).abs_diff(target));
                         }
                     }
@@ -619,6 +644,12 @@ impl Log {
 
         let spread = |kind| Some(self.spread(kind, period)?.map(|ns| (ns + 500) / 1000));
         Period {
+            pacing: Some(live::Pacing {
+                real_error: spread(Timing::RealError),
+                generated_error: spread(Timing::GeneratedError),
+                submitted: spread(Timing::SubmitSpacing),
+                displayed: spread(Timing::DisplaySpacing),
+            }),
             anti_lag: live::AntiLag {
                 counts: Some(
                     [Timing::AntiLagSubmit, Timing::AntiLagScreen]
@@ -632,8 +663,7 @@ impl Log {
                 delay: spread(Timing::SubmitDelay),
                 display_counts: Some(
                     [
-                        Timing::Midpoint,
-                        Timing::Spacing,
+                        Timing::DisplaySpacing,
                         Timing::GapChange,
                         Timing::Application,
                     ]
@@ -642,8 +672,7 @@ impl Log {
             },
             submission: live::Submission {
                 unreliable: outputs.iter().any(|(_, m)| m.unreliable),
-                midpoint: spread(Timing::SubmitMidpoint),
-                multi: spread(Timing::SubmitSpacing),
+                ..Default::default()
             },
             context: 0,
             game: rate(game.iter().copied()),
@@ -654,12 +683,12 @@ impl Log {
                 .iter()
                 .filter_map(|(_, m)| m.skipped)
                 .reduce(u64::saturating_add),
-            midpoint: spread(Timing::Midpoint),
+            midpoint: None,
             gap: spread(Timing::GapChange),
             simulation: spread(Timing::Simulation),
             application: spread(Timing::Application),
             copy: spread(Timing::Copy),
-            multi: spread(Timing::Spacing),
+            multi: None,
         }
     }
 
@@ -669,6 +698,7 @@ impl Log {
         let mut add = |label: String, values: [Option<String>; 2], detail, first| {
             let [session, recent] = values.map(|value| value.unwrap_or_else(|| "—".to_owned()));
             rows.push(Reading {
+                distribution: None,
                 label,
                 session,
                 recent,
@@ -891,10 +921,46 @@ pub(crate) mod tests {
 
     fn value(log: &Log, period: Range<u64>, label: &str) -> String {
         let rows = log.table([Some(&period), Some(&period)]);
-        let row = rows.iter().find(|row| row.label == label);
+        let row = rows
+            .iter()
+            .flat_map(Reading::export_rows)
+            .find(|(name, _, _)| name == label);
         row.unwrap_or_else(|| panic!("{label} is missing"))
-            .recent
-            .clone()
+            .2
+            .to_owned()
+    }
+
+    #[test]
+    fn schedule_errors_are_independent_of_real_gap_changes_and_even_spacing() {
+        let mut text = String::new();
+        // Both real gaps match the plan. The first generated frame was on
+        // schedule but a millisecond away from the actual midpoint.
+        for (i, g, sent, plan) in [
+            (1, 0, 1, 1),
+            (2, 1, 6, 6),
+            (3, 0, 13, 13),
+            (4, 1, 18, 19),
+            (5, 2, 23, 22),
+            (6, 0, 28, 28),
+            (8, 0, 40, 41),
+            (9, 0, 45, 0),
+            (10, 0, 60, 62),
+            (11, 0, 72, 73),
+        ] {
+            let _ = writeln!(text, "{HEADER}context=1 source={i} ordinal={i} generated={g} event=output scheduled_ns={} started_ns={} result=0 feedback=0",plan * MS,sent * MS);
+        }
+        let log = log(&text);
+        let values = |kind| {
+            log.timing(kind, &(0..log.length))
+                .iter()
+                .map(|&(_, v)| v)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(Timing::RealError), [0, 0, MS]);
+        assert_eq!(values(Timing::GeneratedError), [0, MS, MS]);
+        assert_eq!(values(Timing::SubmitSpacing), [MS, 0, 0]);
+        assert_eq!(values(Timing::SubmitGap)[0], 3 * MS);
+        assert!(values(Timing::DisplaySpacing).is_empty());
     }
 
     #[test]
@@ -903,12 +969,24 @@ pub(crate) mod tests {
         let whole = 0..log.length;
         for (label, expected) in [
             ("Game FPS", "100.00"),
-            ("Midpoint error — median", "200 µs"),
-            ("Midpoint error — p99", "800 µs"),
-            ("Real frame gap change — median", "0.00 ms"),
-            ("Real frame gap change — p99", "2.12 ms"),
-            ("Simulation latency — median", "23.0 ms"),
-            ("Real GPU copy — median", "0.300 ms"),
+            (
+                "Shown on screen · Generated vs even spacing — median",
+                "200 µs",
+            ),
+            (
+                "Shown on screen · Generated vs even spacing — p99",
+                "800 µs",
+            ),
+            (
+                "Shown on screen · Real gap vs previous gap — median",
+                "0.00 ms",
+            ),
+            (
+                "Shown on screen · Real gap vs previous gap — p99",
+                "2.12 ms",
+            ),
+            ("Simulation to screen — median", "23.0 ms"),
+            ("GPU cost · Real GPU copy — median", "0.300 ms"),
             ("Lost frames", "1"),
             ("Generated latency — median", "18.20 ms"),
             ("Reflex hold — median", "5.00 ms"),
@@ -924,7 +1002,10 @@ pub(crate) mod tests {
         );
         // Two real frames enclose each generated one, except after the first, the discarded and
         // the two unanswered outputs.
-        assert_eq!(log.timing(Timing::Midpoint, &whole).len(), 100 - 1 - 1 - 2);
+        assert_eq!(
+            log.timing(Timing::DisplaySpacing, &whole).len(),
+            100 - 1 - 1 - 2
+        );
     }
 
     #[test]
@@ -953,7 +1034,7 @@ pub(crate) mod tests {
         let log = log(&text);
         let all = 0..log.length;
         let period = log.period(&all);
-        assert_eq!(period.host.display_counts, Some([0, 0, 2, 6]));
+        assert_eq!(period.host.display_counts, Some([0, 2, 6]));
         assert_eq!(period.host.delay, Some([2000; 3]));
         assert_eq!(period.anti_lag.counts, Some([15, 6]));
         assert_eq!(period.anti_lag.submit, Some([9000; 3]));
@@ -1002,24 +1083,29 @@ pub(crate) mod tests {
         }
         let log = log(&text);
         let full = 0..log.length;
-        assert_eq!(log.timing(Timing::Midpoint, &full).len(), 1);
-        assert_eq!(log.timing(Timing::SubmitMidpoint, &full).len(), 3);
+        assert_eq!(log.timing(Timing::DisplaySpacing, &full).len(), 1);
+        assert_eq!(log.timing(Timing::SubmitSpacing, &full).len(), 3);
         assert_eq!(log.shown.len(), 8);
         assert!(log.lost.is_empty());
         let bad = log.period(&(15 * MS..log.length));
         assert!(bad.submission.unreliable);
-        assert_eq!(bad.submission.midpoint, Some([0; 3]));
+        assert_eq!(bad.pacing.as_ref().unwrap().submitted, Some([0; 3]));
         assert_eq!(bad.host.gap, Some([0; 3]));
-        assert_eq!(bad.host.display_counts, Some([0; 4]));
+        assert_eq!(bad.host.display_counts, Some([0; 3]));
         assert_eq!(log.timing(Timing::SubmitDelay, &full).len(), 4);
-        assert_eq!(bad.midpoint, None);
+        assert_eq!(bad.pacing.as_ref().unwrap().displayed, None);
         assert_eq!(bad.application, None);
         assert!(!log.period(&(0..14 * MS)).submission.unreliable);
         let bad_part = 15 * MS..log.length;
         let rows = log.table([Some(&full), Some(&bad_part)]);
         let timing = rows
             .iter()
-            .find(|r| r.label == "Midpoint error — median")
+            .find(|r| {
+                r.label == "Generated vs even spacing"
+                    && r.distribution
+                        .as_ref()
+                        .is_some_and(|d| d.section == "Shown on screen")
+            })
             .unwrap();
         assert_ne!(timing.session, "—");
         assert_eq!(timing.recent, "—");
@@ -1062,10 +1148,10 @@ pub(crate) mod tests {
         }
         let log = log(&text);
         let full = 0..log.length;
-        assert_eq!(log.timing(Timing::Midpoint, &full).len(), 1);
-        assert_eq!(log.timing(Timing::SubmitMidpoint, &full).len(), 1);
-        assert!(!log.has(Timing::SubmitSpacing));
-        assert!(!log.has(Timing::Spacing));
+        assert_eq!(log.timing(Timing::DisplaySpacing, &full).len(), 1);
+        assert_eq!(log.timing(Timing::SubmitSpacing, &full).len(), 1);
+        assert_eq!(log.spread(Timing::SubmitSpacing, &full), Some([0; 3]));
+        assert_eq!(log.spread(Timing::DisplaySpacing, &full), Some([0; 3]));
         assert_eq!(log.timing(Timing::GapChange, &full).len(), 2);
         assert_eq!(log.period(&full).skipped, Some(3));
     }
@@ -1131,11 +1217,19 @@ pub(crate) mod tests {
     #[test]
     fn a_period_contains_only_its_own_frames() {
         let log = log(&text());
-        let late = value(&log, 400 * MS..600 * MS, "Real frame gap change — p99");
+        let late = value(
+            &log,
+            400 * MS..600 * MS,
+            "Shown on screen · Real gap vs previous gap — p99",
+        );
         assert_ne!(late, "0.00 ms");
         let calm = 100 * MS..300 * MS;
         assert_eq!(
-            value(&log, calm.clone(), "Real frame gap change — p99"),
+            value(
+                &log,
+                calm.clone(),
+                "Shown on screen · Real gap vs previous gap — p99"
+            ),
             "0.00 ms"
         );
         assert_eq!(value(&log, calm.clone(), "Lost frames"), "0");

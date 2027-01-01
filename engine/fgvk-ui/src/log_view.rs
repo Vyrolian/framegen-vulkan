@@ -15,15 +15,17 @@ const SECOND: f64 = 1e9;
 const PART: u64 = 250_000_000;
 
 /// The charts, with the names of the main and the second line.
-const CHARTS: [(&str, Option<Timing>); 8] = [
+const CHARTS: [(&str, Option<Timing>); 10] = [
     ("FPS", None),
     ("Latency", Some(Timing::Simulation)),
     ("Displayed gap", Some(Timing::ShownGap)),
-    ("Real gap change", Some(Timing::GapChange)),
-    ("Midpoint error", Some(Timing::Midpoint)),
+    ("Real gap vs plan", Some(Timing::RealError)),
+    ("Generated vs plan", Some(Timing::GeneratedError)),
+    ("Real gap change · driver", Some(Timing::SubmitGap)),
+    ("Generated spacing · driver", Some(Timing::SubmitSpacing)),
+    ("Real gap change · screen", Some(Timing::GapChange)),
+    ("Generated spacing · screen", Some(Timing::DisplaySpacing)),
     ("Reflex hold", Some(Timing::Hold)),
-    ("Submission midpoint", Some(Timing::SubmitMidpoint)),
-    ("Submission spacing", Some(Timing::SubmitSpacing)),
 ];
 
 type Lines = [Vec<Point>; 2];
@@ -104,8 +106,8 @@ impl LogView {
             text,
             "\n| Reading | Whole log | Selection |\n| --- | ---: | ---: |"
         );
-        for row in &self.table {
-            let _ = writeln!(text, "| {} | {} | {} |", row.label, row.session, row.recent);
+        for (label, a, b) in self.table.iter().flat_map(Reading::export_rows) {
+            let _ = writeln!(text, "| {label} | {a} | {b} |");
         }
         text
     }
@@ -376,25 +378,44 @@ mod tests {
                 ..Default::default()
             };
             // A headless test has no GPU to receive the font atlas.
-            ctx.run_ui(input, |ui| view.show(ui)).textures_delta.clear();
+            let mut result = ctx.run_ui(input, |ui| view.show(ui));
+            result.textures_delta.clear();
+            result
         };
+        // Locate the actual chart even when the list of available metrics wraps.
+        let first = frame(&mut view, vec![]);
+        let y = first
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. }
+                    if (points[1].x - points[0].x).abs() > 300. =>
+                {
+                    Some(points[0].y)
+                }
+                _ => None,
+            })
+            .expect("chart grid");
         let button = |x: f32, pressed| Event::PointerButton {
-            pos: pos2(x, 100.0),
+            pos: pos2(x, y),
             button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
         };
-        frame(&mut view, vec![]);
-        frame(&mut view, vec![Event::PointerMoved(pos2(150.0, 100.0))]);
+        frame(&mut view, vec![Event::PointerMoved(pos2(150.0, y))]);
         frame(&mut view, vec![button(150.0, true)]);
-        frame(&mut view, vec![Event::PointerMoved(pos2(300.0, 100.0))]);
-        frame(&mut view, vec![Event::PointerMoved(pos2(350.0, 100.0))]);
+        frame(&mut view, vec![Event::PointerMoved(pos2(300.0, y))]);
+        frame(&mut view, vec![Event::PointerMoved(pos2(350.0, y))]);
         frame(&mut view, vec![button(350.0, false)]);
         let period = view.selection.clone().expect("a selected period");
         let share = (period.end - period.start) as f64 / view.log.length as f64;
         assert!((0.35..0.5).contains(&share), "{share}");
         assert_ne!(view.table[0].recent, "—");
-        assert!(view.markdown().contains("Selection: "));
+        let exported = view.markdown();
+        assert!(exported.contains("Selection: "));
+        assert!(exported.contains("Sent to driver · Real gap vs previous gap — p95"));
+        assert!(exported.contains("Shown on screen · Real gap vs previous gap — p95"));
+        assert!(exported.contains("GPU cost · Real GPU copy — p99"));
         frame(&mut view, vec![button(200.0, true)]);
         frame(&mut view, vec![button(200.0, false)]);
         assert_eq!(view.selection, None);

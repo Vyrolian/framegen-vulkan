@@ -4,7 +4,7 @@
 mod parse;
 mod stats;
 pub use stats::Reading;
-pub(crate) use stats::{table, AntiLag, Host, Period, Submission};
+pub(crate) use stats::{table, AntiLag, Host, Pacing, Period, Submission};
 #[cfg(test)]
 mod tests;
 
@@ -90,7 +90,9 @@ impl fmt::Display for Row {
             Row::Table(rows) => {
                 writeln!(f, "Reading | Session | Last 5 s")?;
                 for row in rows {
-                    writeln!(f, "{} | {} | {}", row.label, row.session, row.recent)?;
+                    for (label, a, b) in row.export_rows() {
+                        writeln!(f, "{label} | {a} | {b}")?;
+                    }
                 }
                 Ok(())
             }
@@ -217,6 +219,7 @@ impl Follower {
         let mut submissions = [None, None];
         let mut host = [None, None];
         let mut anti_lag = [None, None];
+        let mut pacing = [None, None];
         let mut invalid = false;
         let mut simulation = Latency::default();
         let mut application = Latency::default();
@@ -235,6 +238,8 @@ impl Follower {
                 submissions[index] = Some((context, data));
             } else if let Some((index, context, data)) = stats::host(line) {
                 host[index] = Some((context, data));
+            } else if let Some((index, context, data)) = stats::pacing(line) {
+                pacing[index] = Some((context, data));
             } else if let Some((index, context, data)) = stats::anti_lag(line) {
                 anti_lag[index] = Some((context, data));
             } else if let Some(record) = parse_line(line) {
@@ -263,6 +268,13 @@ impl Follower {
             }
             if let Some((_, data)) = anti_lag.filter(|(context, _)| *context == p.context) {
                 p.anti_lag = data;
+            }
+        }
+        for (period, values) in periods.iter_mut().zip(pacing) {
+            if let Some(p) = period {
+                p.pacing = values
+                    .filter(|(context, _)| *context == p.context)
+                    .map(|(_, data)| data);
             }
         }
         if let [Some(session), Some(recent)] = periods {

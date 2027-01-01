@@ -118,7 +118,8 @@ pub(super) enum Event {
     },
     Source(Tag, Frame),
     Identify(Tag, Frame),
-    Output(Tag, vk::PresentModeKHR, u64),
+    // Start of the driver call and its planned slot (zero if unscheduled).
+    Output(Tag, vk::PresentModeKHR, u64, u64),
     Copy {
         context: u64,
         ordinal: u64,
@@ -530,7 +531,7 @@ impl Readings {
                 window.routes = frame.routes;
                 window.application[mode_slot(frame.mode)] += 1;
             }
-            Event::Output(tag, mode, started) => {
+            Event::Output(tag, mode, started, scheduled) => {
                 if let Some(l) = self
                     .latencies
                     .iter_mut()
@@ -542,7 +543,7 @@ impl Readings {
                     } else {
                         [0, 0]
                     };
-                    l.stats.output(now, tag, started, times);
+                    l.stats.output(now, tag, started, scheduled, times);
                 }
                 let window = self.window(tag.context);
                 window.outputs += 1;
@@ -942,8 +943,8 @@ mod tests {
         assert!(r.snapshot(2 * SECOND).is_none());
         for source in 1..=3 {
             r.apply(Event::Source(tag(5, source, 0), frame(0, 2)), 0);
-            r.apply(Event::Output(tag(5, source, 1), MAILBOX, 0), 0);
-            r.apply(Event::Output(tag(5, source, 0), MAILBOX, 0), 0);
+            r.apply(Event::Output(tag(5, source, 1), MAILBOX, 0, 0), 0);
+            r.apply(Event::Output(tag(5, source, 0), MAILBOX, 0, 0), 0);
         }
         r.apply(Event::Source(tag(6, 1, 0), frame(0, 2)), 0);
         r.apply(

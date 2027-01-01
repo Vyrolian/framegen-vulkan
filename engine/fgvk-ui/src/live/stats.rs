@@ -3,12 +3,42 @@
 #[derive(Debug, PartialEq)]
 pub struct Reading {
     pub label: String,
+    pub distribution: Option<Distribution>,
     pub session: String,
     pub recent: String,
     pub detail: &'static str,
     pub extra: [String; 2],
     pub emphasis: bool,
     pub group: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Distribution {
+    pub section: &'static str,
+    /// p95 and p99 for each of the two periods. The main values are medians.
+    pub tails: [[String; 2]; 2],
+}
+
+impl Reading {
+    pub fn export_rows(&self) -> impl Iterator<Item = (String, &str, &str)> {
+        let first = self.distribution.as_ref().map_or_else(
+            || self.label.clone(),
+            |d| format!("{} · {} — median", d.section, self.label),
+        );
+        let tails = self.distribution.iter().flat_map(move |d| {
+            ["p95", "p99"]
+                .into_iter()
+                .enumerate()
+                .map(move |(i, name)| {
+                    (
+                        format!("{} · {} — {name}", d.section, self.label),
+                        d.tails[0][i].as_str(),
+                        d.tails[1][i].as_str(),
+                    )
+                })
+        });
+        std::iter::once((first, self.session.as_str(), self.recent.as_str())).chain(tails)
+    }
 }
 
 type Percentiles = Option<[u64; 3]>;
@@ -24,7 +54,7 @@ pub(crate) struct Submission {
 pub(crate) struct Host {
     pub gap: Percentiles,
     pub delay: Percentiles,
-    pub display_counts: Option<[u64; 4]>,
+    pub display_counts: Option<[u64; 3]>,
 }
 
 #[derive(Default)]
@@ -34,9 +64,18 @@ pub(crate) struct AntiLag {
     pub screen: Percentiles,
 }
 
+#[derive(Default)]
+pub(crate) struct Pacing {
+    pub real_error: Percentiles,
+    pub generated_error: Percentiles,
+    pub submitted: Percentiles,
+    pub displayed: Percentiles,
+}
+
 /// What the table shows for one period.
 #[derive(Default)]
 pub(crate) struct Period {
+    pub pacing: Option<Pacing>,
     pub submission: Submission,
     pub host: Host,
     pub anti_lag: AntiLag,
@@ -84,6 +123,7 @@ pub(super) fn parse(line: &str) -> Option<(usize, Period)> {
     };
     let mut field = |key: &str| it.next()?.strip_prefix(key);
     let period = Period {
+        pacing: None,
         submission: Submission::default(),
         host: Host::default(),
         anti_lag: AntiLag::default(),
@@ -109,6 +149,26 @@ pub(super) fn parse(line: &str) -> Option<(usize, Period)> {
         multi: triple(field("multi=")?)?,
     };
     it.next().is_none().then_some((index, period))
+}
+
+pub(super) fn pacing(line: &str) -> Option<(usize, u64, Pacing)> {
+    let mut fields = line
+        .strip_prefix("fgvk-live-pacing version=1 ")?
+        .split_ascii_whitespace();
+    let context = fields.next()?.strip_prefix("context=")?.parse().ok()?;
+    let index = match fields.next()? {
+        "session" => 0,
+        "recent" => 1,
+        _ => return None,
+    };
+    let mut read = |key: &str| triple(fields.next()?.strip_prefix(key)?);
+    let timing = Pacing {
+        submitted: read("submitted=")?,
+        displayed: read("displayed=")?,
+        real_error: read("real_error=")?,
+        generated_error: read("generated_error=")?,
+    };
+    fields.next().is_none().then_some((index, context, timing))
 }
 
 pub(super) fn anti_lag(line: &str) -> Option<(usize, u64, AntiLag)> {
@@ -170,8 +230,7 @@ pub(super) fn host(line: &str) -> Option<(usize, u64, Host)> {
     };
     let mut count = |name: &str| fields.next()?.strip_prefix(name)?.parse::<u64>().ok();
     let display_counts = Some([
-        count("mid=")?,
-        count("multi=")?,
+        count("mid=")?.saturating_add(count("multi=")?),
         count("gap_count=")?,
         count("latency=")?,
     ]);
@@ -230,7 +289,7 @@ enum Coverage {
 enum Layout {
     First,
     Next,
-    Distribution,
+    Distribution(&'static str),
 }
 
 // The order and height are independent of coverage. A missing sample
@@ -242,6 +301,7 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
         |name: &str, [session, recent]: [String; 2], detail: &'static str, emphasis, group| {
             rows.push(Reading {
                 label: name.to_owned(),
+                distribution: None,
                 session,
                 recent,
                 detail,
@@ -319,70 +379,77 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
             }
             fields.join(" · ")
         });
-        let length = if matches!(layout, Distribution) { 3 } else { 1 };
-        for (i, name) in ["median", "p95", "p99"].iter().take(length).enumerate() {
-            let [session, recent] = [0, 1].map(|j| value(sample(j, i), format));
-            rows.push(Reading {
-                label: format!("{label} — {name}"),
-                session,
-                recent,
-                detail,
-                extra: extra.clone(),
-                emphasis: i == 0,
-                group: !matches!(layout, Next) && i == 0,
-            });
-        }
+        let values = |i| [0, 1].map(|j| value(sample(j, i), format));
+        let [session, recent] = values(0);
+        let distribution = match layout {
+            Distribution(section) => Some(self::Distribution {
+                section,
+                tails: [0, 1].map(|j| [1, 2].map(|i| value(sample(j, i), format))),
+            }),
+            _ => None,
+        };
+        rows.push(Reading {
+            label: if distribution.is_some() {
+                label.into()
+            } else {
+                format!("{label} — median")
+            },
+            distribution,
+            session,
+            recent,
+            detail,
+            extra,
+            emphasis: true,
+            group: matches!(layout, First),
+        });
     };
+    const ACCURACY: &str = "Schedule accuracy";
+    const SUBMISSION: &str = "Sent to driver";
+    const DISPLAY: &str = "Shown on screen";
     series(
-        "Submission midpoint error",
-        periods.map(|p| p.submission.midpoint),
+        "Real gap vs plan",
+        periods.map(|p| p.pacing.as_ref().and_then(|v| v.real_error)),
         micros,
-        "How far the generated present call was from halfway between the two real present calls.",
-        Submit,
-        First,
+        "Difference between the planned and actual time between two real submissions. Equal delays on both calls cancel out.",
+        Submit, Distribution(ACCURACY),
     );
     series(
-        "Submission spacing error",
-        periods.map(|p| p.submission.multi),
+        "Generated time vs plan",
+        periods.map(|p| p.pacing.as_ref().and_then(|v| v.generated_error)),
         micros,
-        "Distance from evenly spaced present calls when there are multiple generated frames between real frames.",
-        Submit,
-        Next,
+        "How early or late FGVK called present for each generated frame relative to its planned time.",
+        Submit, Distribution(ACCURACY),
     );
     series(
-        "Real submit gap change",
-        periods.map(|p| p.host.gap),
-        millis,
-        "Absolute change between consecutive intervals at FGVK’s real-frame present calls, before display.",
-        Submit,
-        Next,
+        "Real gap vs previous gap",
+        periods.map(|p|p.host.gap), millis,
+        "How much the interval between real submissions changed from the previous interval, even if both matched the plan.",
+        Submit, Distribution(SUBMISSION),
     );
+    // A legacy snapshot can give the right answer for a single group size.
+    // Two sets of percentiles cannot be combined without the samples.
     series(
-        "Midpoint error",
-        periods.map(|p| p.midpoint),
+        "Generated vs even spacing",
+        periods.map(|p| p.pacing.as_ref().map_or_else(||p.submission.midpoint.xor(p.submission.multi), |v| v.submitted)),
         micros,
-        "Absolute distance of a generated frame from halfway between its two displayed real neighbours.",
-        Display(0),
-        Distribution,
+        "Distance from even spacing between the surrounding real present calls. A single generated frame should be halfway between them.",
+        Submit, Distribution(SUBMISSION),
     );
     series(
-        "Generated spacing error",
-        periods.map(|p| p.multi),
+        "Real gap vs previous gap",
+        periods.map(|p|p.gap), millis,
+        "How much the interval between displayed real frames changed from the previous interval, using compositor timestamps.",
+        Display(1), Distribution(DISPLAY),
+    );
+    series(
+        "Generated vs even spacing",
+        periods.map(|p|p.pacing.as_ref().map_or_else(||p.midpoint.xor(p.multi),|v| v.displayed)),
         micros,
-        "With multiple generated frames between displayed real frames, distance from each evenly spaced position.",
-        Display(1),
-        Next,
+        "Distance from even spacing between the surrounding displayed real frames. Requires reliable compositor timestamps.",
+        Display(0), Distribution(DISPLAY),
     );
     series(
-        "Real frame gap change",
-        periods.map(|p| p.gap),
-        millis,
-        "Absolute change between consecutive gaps in displayed real frames.",
-        Display(2),
-        Distribution,
-    );
-    series(
-        "Game present to submit",
+        "Game present to driver",
         periods.map(|p| p.host.delay),
         millis,
         "Time from the game entering present to FGVK calling the driver for that real frame. Excludes later driver, compositor and screen time.",
@@ -390,15 +457,15 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
         First,
     );
     series(
-        "Present latency",
+        "Game present to screen",
         periods.map(|p| p.application),
         latency,
         "Application vkQueuePresentKHR entry to the display time of the real frame.",
-        Display(3),
+        Display(2),
         Next,
     );
     series(
-        "Simulation latency",
+        "Simulation to screen",
         periods.map(|p| p.simulation),
         latency,
         "Reflex simulation start to the display time of the real frame.",
@@ -406,7 +473,7 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
         Next,
     );
     series(
-        "Anti-Lag to submit (est.)",
+        "Anti-Lag to driver (est.)",
         periods.map(|p| p.anti_lag.submit),
         latency,
         "End of the Anti-Lag input wait to the real frame’s present call. Includes game rendering. Without frame IDs, one input between game presents gives an estimate.",
@@ -427,14 +494,14 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
         copy,
         "GPU timestamps from the transfer stage to the end of the real frame copy. Excludes CPU time and generated frames.",
         Submit,
-        First,
+        Distribution("GPU cost"),
     );
     for (name, counts, detail, first) in [
         ("Lost frames", periods.map(|p| p.lost), "Outputs explicitly discarded by the compositor. Missing callbacks do not count as losses.",true),
         ("Skipped generation",periods.map(|p|p.skipped),"Planned generated frames skipped by the renderer before presentation.",false)
     ] {
         let [session,recent]=counts.map(|n|value(n,|n|n.to_string()));
-        rows.push(Reading {label:name.into(),session,recent,detail,extra:Default::default(),emphasis:first,group:first});
+        rows.push(Reading {label:name.into(),distribution:None,session,recent,detail,extra:Default::default(),emphasis:first,group:first});
     }
     rows
 }

@@ -793,7 +793,7 @@ impl Trace {
         steps.done("present_return");
         let output_mode = self.output_mode_override.unwrap_or(self.application_mode);
         if let Some(live) = &self.live {
-            live.send(Event::Output(tag, output_mode, start));
+            live.send(Event::Output(tag, output_mode, start, self.copy.scheduled));
         }
         let end = now();
         self.record(Record::Output(

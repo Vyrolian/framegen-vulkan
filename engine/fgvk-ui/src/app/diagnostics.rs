@@ -151,17 +151,49 @@ pub(crate) fn readings_table(
                 .x
                 .ceil()
         };
-        let room = (ui.available_width() - 12.0).max(0.0);
-        let column = (measure("123.456 ms", TextStyle::Monospace) + 1.0).min(room * 0.32);
         fn caption(r: &Reading) -> &str {
             r.label.strip_suffix(" — median").unwrap_or(&r.label)
         }
-        let name = readings
+        let available = ui.available_width();
+        let label_width = readings
             .iter()
             .map(|r| measure(caption(r), TextStyle::Body))
             .fold(0.0, f32::max)
-            .min(room - 2.0 * column);
-        let row = |ui: &mut Ui, label: &str, values: [&str; 2], strong: bool, header: bool| {
+            + 2.0;
+        let period = columns
+            .map(|c| measure(c, TextStyle::Body))
+            .into_iter()
+            .fold(0., f32::max)
+            + 2.;
+        let full = measure("123.456 ms", TextStyle::Monospace) + 1.;
+        let section_width = measure("Schedule accuracy", TextStyle::Body) + 2.;
+        let column = full.min(((available - 12.0) * 0.32).max(0.));
+        let name = label_width.min((available - 2.0 * column - 12.).max(0.));
+
+        // Use the same three percentiles at every width. Stack the two
+        // periods on small windows, then move the label above them if needed.
+        let wide = available >= label_width + 6. * (full + 6.);
+        let number = full.min(((available - period - 18.) / 3.).max(0.));
+        let block = 3. * number + 12.;
+        let stacked = available < label_width + period + block + 12.;
+        let left = if stacked {
+            (available - block - 6.).max(0.)
+        } else {
+            label_width + period + 6.
+        };
+        let cell = |ui: &mut Ui, width: f32, text: RichText, right: bool| {
+            let layout = if right {
+                Layout::right_to_left(Align::Center)
+            } else {
+                Layout::left_to_right(Align::Center)
+            };
+            ui.allocate_ui_with_layout(egui::vec2(width, height), layout, |ui| {
+                ui.set_min_width(width);
+                ui.add(Label::new(text).truncate());
+            });
+        };
+        let heading = |s: &str| RichText::new(s).color(palette.accent);
+        let pair = |ui: &mut Ui, label: &str, values: [&str; 2], strong: bool, header: bool| {
             let color = if header {
                 palette.accent
             } else if strong {
@@ -170,51 +202,135 @@ pub(crate) fn readings_table(
                 palette.subtext0
             };
             ui.horizontal(|ui| {
-                let label = RichText::new(label).color(color);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(name, height),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.set_min_width(name);
-                        ui.add(Label::new(if strong { label.strong() } else { label }).truncate());
-                    },
-                );
+                cell(ui, name, RichText::new(label).color(color), false);
                 for text in values {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(column, height),
-                        Layout::right_to_left(Align::Center),
-                        |ui| {
-                            ui.set_min_width(column);
-                            let number = RichText::new(text).color(color);
-                            let number = if header { number } else { number.monospace() };
-                            ui.add(
-                                Label::new(if strong { number.strong() } else { number })
-                                    .truncate(),
-                            );
-                        },
+                    let text = RichText::new(text).color(color);
+                    cell(
+                        ui,
+                        column,
+                        if header { text } else { text.monospace() },
+                        true,
                     );
                 }
             })
             .response
         };
-        ui.scope(|ui| {
-            ui.set_max_width(name + 2.0 * column + 12.0);
-            row(ui, "Reading", columns, true, true);
-            ui.add(egui::Separator::default().spacing(4.0));
-            for r in readings {
-                if r.group {
-                    ui.add(egui::Separator::default().spacing(4.0));
-                }
-                row(ui, caption(r), [&r.session, &r.recent], r.emphasis, false).on_hover_ui(|ui| {
-                    ui.label(r.detail);
-                    for (column, extra) in columns.iter().zip(&r.extra) {
-                        if !extra.is_empty() {
-                            ui.label(format!("{column} · {extra}"));
-                        }
-                    }
-                });
+        let triple = |ui: &mut Ui, values: [&str; 3], header: bool| {
+            for text in values {
+                let text = if header {
+                    heading(text)
+                } else {
+                    RichText::new(text).monospace().color(palette.text)
+                };
+                cell(ui, number, text, true);
             }
-        });
+        };
+        let mut section = None;
+        pair(ui, "Frame rate", columns, true, true);
+        for r in readings {
+            let response = if let Some(dist) = &r.distribution {
+                if section != Some(dist.section) {
+                    section = Some(dist.section);
+                    ui.add_space(5.);
+                    let own_line = !wide && left < section_width;
+                    if own_line {
+                        ui.label(heading(dist.section));
+                    }
+                    ui.horizontal(|ui| {
+                        if wide {
+                            cell(ui, label_width, heading(dist.section), false);
+                            for column in columns {
+                                cell(ui, block, heading(column), true);
+                            }
+                        } else {
+                            cell(
+                                ui,
+                                left,
+                                heading(if own_line { "" } else { dist.section }),
+                                false,
+                            );
+                            triple(ui, ["Median", "P95", "P99"], true);
+                        }
+                    });
+                    if wide {
+                        ui.horizontal(|ui| {
+                            cell(ui, label_width, heading(""), false);
+                            for _ in columns {
+                                triple(ui, ["Median", "P95", "P99"], true);
+                            }
+                        });
+                    }
+                }
+                let values = |i: usize| {
+                    [
+                        [r.session.as_str(), r.recent.as_str()][i],
+                        &dist.tails[i][0],
+                        &dist.tails[i][1],
+                    ]
+                };
+                if wide {
+                    ui.horizontal(|ui| {
+                        cell(ui, label_width, RichText::new(&r.label), false);
+                        for i in 0..2 {
+                            triple(ui, values(i), false);
+                        }
+                    })
+                    .response
+                } else {
+                    ui.scope(|ui| {
+                        if stacked {
+                            ui.label(&r.label);
+                        }
+                        for (i, column) in columns.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                if !stacked {
+                                    cell(
+                                        ui,
+                                        label_width,
+                                        RichText::new(if i == 0 { &r.label } else { "" }),
+                                        false,
+                                    );
+                                }
+                                cell(
+                                    ui,
+                                    if stacked { left } else { period },
+                                    RichText::new(*column).color(palette.subtext0),
+                                    false,
+                                );
+                                triple(ui, values(i), false);
+                            });
+                        }
+                    })
+                    .response
+                }
+            } else {
+                if let Some(previous) = section.take() {
+                    ui.add_space(5.);
+                    pair(
+                        ui,
+                        if previous == "GPU cost" {
+                            "Frame counts"
+                        } else {
+                            "Latency · median"
+                        },
+                        columns,
+                        true,
+                        true,
+                    );
+                } else if r.group {
+                    ui.add(egui::Separator::default().spacing(4.));
+                }
+                pair(ui, caption(r), [&r.session, &r.recent], r.emphasis, false)
+            };
+            response.on_hover_ui(|ui| {
+                ui.label(r.detail);
+                for (column, extra) in columns.iter().zip(&r.extra) {
+                    if !extra.is_empty() {
+                        ui.label(format!("{column} · {extra}"));
+                    }
+                }
+            });
+        }
         hint(ui, footnote);
     });
 }
@@ -223,6 +339,7 @@ pub(crate) fn readings_table(
 fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
     let line = |name: &str, a: &str, b: &str| Reading {
         label: name.into(),
+        distribution: None,
         session: a.into(),
         recent: b.into(),
         detail: "readings",
@@ -288,5 +405,73 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
         let label = position("Real frame gap change");
         assert!(width < 500. || second.left() - label.right() < 60.);
         assert!(recent.right() - session.right() < 100.);
+    }
+}
+
+#[test]
+fn pacing_columns_keep_real_first_and_show_all_copy_percentiles() {
+    use crate::live::{table, Period};
+    let rows = table([
+        Period {
+            copy: Some([197, 249, 351]),
+            ..Default::default()
+        },
+        Period {
+            copy: Some([109, 200, 333]),
+            ..Default::default()
+        },
+    ]);
+    for width in [340., 500., 580., 1400.] {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, &theme::current(&ctx));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 1600.),
+            )),
+            ..Default::default()
+        };
+        let mut result = ctx.run_ui(input, |ui| {
+            readings_table(ui, &rows, ["Session", "Last 5 s"], "")
+        });
+        result.textures_delta.clear();
+        let positions = |name: &str| {
+            result
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name && !t.galley.elided => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = |name: &str| {
+            *positions(name)
+                .first()
+                .unwrap_or_else(|| panic!("missing {name} at {width}"))
+        };
+        assert!(first("Real gap vs plan").top() < first("Generated time vs plan").top());
+        for (i, title) in ["Sent to driver", "Shown on screen"]
+            .into_iter()
+            .enumerate()
+        {
+            let real = positions("Real gap vs previous gap")[i];
+            let generated = positions("Generated vs even spacing")[i];
+            assert!(first(title).top() < real.top() && real.top() < generated.top());
+        }
+        for group in [
+            ["Median", "P95", "P99"],
+            ["0.197 ms", "0.249 ms", "0.351 ms"],
+            ["0.109 ms", "0.200 ms", "0.333 ms"],
+        ] {
+            let [a, b, c] = group.map(first);
+            assert!(
+                a.right() < b.left() && b.right() < c.left() && c.right() <= width + 1.,
+                "{group:?} at {width}"
+            );
+            assert!((a.center().y - c.center().y).abs() <= 1.);
+        }
     }
 }
