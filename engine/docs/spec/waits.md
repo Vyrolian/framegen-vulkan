@@ -21,7 +21,7 @@ Exactly one place holds a game. With two, a frame would wait with its input alre
 | Holder | When | Where the game waits | Release controller |
 | --- | --- | --- | --- |
 | `Driver` | Driver low latency mode remains active and the game is [sleeping](#reflex-limiter) | In its Reflex sleep, held by the driver | off |
-| `Beat` | A [beat](#the-beat-of-a-target-rate) held the start of this frame | In its Reflex sleep, held by the layer | off |
+| `Beat` | A [beat](#the-beat-of-a-target-rate) held the start of this frame | In its Reflex sleep or Anti-Lag input call, held by the layer | off |
 | `Wait` | The game [tells when it reads its input](#games-that-tell-when-they-read-their-input), or its token is [active](#when-the-game-is-held-by-its-own-wait) | In that call or in its own wait, held by the layer | on |
 | `Present` | None of these | At the end of its present, or in the present until the cap's deadline | on |
 
@@ -86,18 +86,24 @@ If a present ends early with an error, the point stays set, and the next blockin
 
 ### Games that tell when they read their input
 
-`VK_AMD_anti_lag` gives a game one command, `vkAntiLagUpdateAMD`, which it calls once per frame right before it reads its input, and which may block. It is the best place of all to hold a game, because nothing has to be guessed: the frame begins when the call returns. D3D12 games reach it through vkd3d-proton as Anti-Lag 2.
+`VK_AMD_anti_lag` lets the application call `vkAntiLagUpdateAMD` before reading input and before presenting. The input call may block. Its return time dates when the application can read input. The game may begin simulation later.
 
 **Why the driver cannot do it.** The driver counts one frame from one `vkQueuePresentKHR` to the next. With generated frames it sees two or more for each frame of the game, takes a frame for half as long as it is or less, and lets the game go far too early.
 
-For [diagnostics](diagnostics.md#live-readings) the layer retains the return time already measured by the hold. It consumes that time once when setting the next release point. Both points must be active, with a single outstanding input and no intervening second input. The return must follow the previous present's admission and precede or coincide with entry to this present. This ordering estimates the association when a game supplies no frame ID. The timestamp never participates in scheduling.
+For [diagnostics](diagnostics.md#live-readings) the layer retains the return time already measured by the hold. It consumes that time once when setting the next release point. Both points must be active, with a single outstanding input and no intervening second input. The return must follow the previous present's admission and precede or coincide with entry to this present. This ordering estimates the association when a game supplies no frame ID. This estimate is for diagnostics only.
+
+With `anti_lag_target` on, the worker can instead match INPUT to PRESENT by frame index, including zero. The swapchain remembers the last 16 outstanding input returns with their application caps. A match belongs to one present only. Duplicates, ambiguity, future returns, returns older than one second and missing markers cannot drive the [target beat](rate.md#the-beat). Turning Anti-Lag off clears the pending inputs and clock.
+
+When a pair is available and the ordinary Target FPS grid is active, the return occupies the same place in the planner as a Reflex simulation start. The next input chooses one release slot. For an uncapped non-FIFO source with prediction enabled, the shared GPU predictor can select a later slot closer to its forecast. FIFO uses the same rebasing as Reflex. Anti-Lag has no separate simulation marker, so only the normal wake cutoff applies. Reflex headroom and marker-delay adjustments have no effect here.
+
+The game's minimum interval and the chosen slot are combined into one deadline. No CPU lock is held during the sleep. With earlier sources still open, an unmarked call, a changed game cap or no usable beat, keep the ordinary release calculation below. Limits under 4 FPS exceed the bounded hold and stay with the driver.
 
 **Who holds.** The call goes to the newest tracked swapchain of the device that has not retired. A thread can still have a reference to a retired swapchain from its last present. If none remain eligible, the driver handles the call.
 
 | Call | The swapchain generates and the release controller is on | Otherwise |
 | --- | --- | --- |
 | Mode on or left to the driver, at the input stage or without a stage | The layer holds the game. The first time it tells the driver to switch its own Anti-Lag off | The driver gets the call. Its `maxFPS` is the lower of the game's and the layer's cap. A cap that is no whole number is rounded up, so that the driver never holds the game longer than the layer would |
-| The same at the present stage | Nothing. It only says that a present follows | The driver gets the call unchanged |
+| The same at the present stage | Pair this frame index with the corresponding input return | The driver gets the call unchanged |
 | Mode off | The driver gets the call unchanged | The same |
 
 With `FGVK_REFLEX=0` the driver always gets the mode "off", and the layer does not hold the game here.

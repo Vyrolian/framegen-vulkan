@@ -341,8 +341,7 @@ pub(super) struct Producer {
     waited_for: Option<Instant>,
     /// Batches that may be unfinished when the next one is admitted.
     ahead: usize,
-    isolated_overlap: bool,
-    overlapped: u64,
+
     window: Option<usize>,
     ids: Arc<Delivery>,
     pub stopping: Arc<AtomicBool>,
@@ -384,9 +383,7 @@ impl Producer {
             joins: 0,
             waited_for: None,
             ahead: 0,
-            isolated_overlap: d.pool.crossing.is_some()
-                && std::env::var_os("FGVK_ISOLATED_OVERLAP").is_some_and(|s| s == "1"),
-            overlapped: 0,
+
             window: None,
             ids,
             stopping: d.resources.stopping.clone(),
@@ -403,11 +400,8 @@ impl Producer {
     }
 
     pub fn restore(self, d: &mut Direct) {
-        if self.isolated_overlap {
-            log!(
-                "framegen-vulkan: separate presentation device overlapped_submissions={}",
-                self.overlapped
-            );
+        if let Some(count) = self.live.routes.overlap {
+            log!("framegen-vulkan: separate presentation device overlapped_submissions={count}");
         }
         if self.depth > 0 || self.failure.is_some() {
             log!(
@@ -561,7 +555,9 @@ impl Producer {
         let overlapped = window.is_some();
         drop(window);
         if overlapped {
-            self.overlapped += 1;
+            if let Some(count) = self.live.routes.overlap.as_mut() {
+                *count += 1;
+            }
         }
         let behind = turn.deadline.is_some() && behind(worker.depth(), self.mode.output());
         // Keep the source deadline for the present wait below.
@@ -570,7 +566,8 @@ impl Producer {
             !behind && !self.mode.spread_pair(count, p.multiplier, p.target)
         });
         let mut plan = self.plan(count, set, &turn, within);
-        if self.isolated_overlap
+        if self.pool.crossing.is_some()
+            && self.live.routes.overlap.is_some()
             && self.can_overlap()
             && has_gap(count, plan.resampled.is_none_or(|batch| batch.real))
             && !metadata.targeted()

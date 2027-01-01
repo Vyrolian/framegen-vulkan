@@ -116,14 +116,25 @@ impl Setup {
             .is_some_and(|s| s.matrices)
     }
 
-    pub(super) fn isolate_output(&self) -> bool {
+    pub(super) fn fp16(&self) -> bool {
+        self.profiles.as_ref().is_some_and(Profiles::fp16)
+    }
+
+    pub(super) fn subgroup_required(&self) -> bool {
         self.profiles
             .as_ref()
-            .is_some_and(|p| p.startup.startup.isolate_output && p.sleet.is_some())
-            && matches!(
-                self.requested_copy(),
-                CopyMode::Auto | CopyMode::Compute | CopyMode::Transfer
-            )
+            .and_then(|p| p.sleet)
+            .is_some_and(|s| s.lanes == crate::backend::Lanes::Required)
+    }
+
+    pub(super) fn isolate_output(&self) -> bool {
+        self.profiles.as_ref().is_some_and(|p| {
+            p.startup.startup.isolate_output
+                && (p.sleet.is_some() || !p.startup.resources.optical_flow)
+        }) && matches!(
+            self.requested_copy(),
+            CopyMode::Auto | CopyMode::Compute | CopyMode::Transfer
+        )
     }
 
     pub(super) unsafe fn on_display(

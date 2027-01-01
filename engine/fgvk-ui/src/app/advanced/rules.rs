@@ -443,7 +443,7 @@ fn display_images(ui: &mut Ui, rules: &mut Rules, members: &[Rule]) {
             ui.strong("Total");
             ui.strong("Reserved");
             ui.end_row();
-            for pair in members.chunks_exact(2) {
+            for pair in members.as_chunks::<2>().0 {
                 let (name, help) = description(pair[0]);
                 ui.label(name).on_hover_text(help);
                 for &rule in pair {
@@ -559,7 +559,7 @@ mod tests {
                 _ => None,
             },
         );
-        for (i, pair) in QUEUES.chunks_exact(2).enumerate() {
+        for (i, pair) in QUEUES.as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(Rules::DEFAULT[pair[0]], [7, 7, 8, 7][i]);
             assert_eq!(Rules::DEFAULT[pair[1]], 3);
             assert_eq!(tuning.rules[pair[0]], [9, 12, 16, 64][i]);

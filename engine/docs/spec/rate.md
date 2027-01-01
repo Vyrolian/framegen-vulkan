@@ -68,7 +68,7 @@ The multiplier is fixed at 2 to 5 without a target. With a target it follows fro
 | Situation | Outputs per source | Source cap |
 | --- | --- | --- |
 | No target | The profile's multiplier | Display rate ÷ multiplier, or the user's lower cap |
-| Target with exact Reflex starts | 1 to 5 | Effective target, with starts aligned to [the beat](#the-beat) |
+| Target with Reflex simulation starts or paired Anti-Lag inputs | 1 to 5 | Effective target, with starts aligned to [the beat](#the-beat) |
 | Target without exact starts | 1 to 5 according to elapsed time and capacity | Effective target ÷ [automatic or manual divisor](#lowest-multiplier-for-a-target) |
 | Target, and `FGVK_TARGET_GRID=1` | As many as the grid needs | Target rate |
 
@@ -78,13 +78,15 @@ The multiplier and the grid for a source use the same known refresh rate. Before
 
 Target FPS favors a whole number of outputs per real frame. Any game or GPU stall can still change individual intervals. Fixed multipliers and the explicit `FGVK_TARGET_GRID=1` override have their own rules.
 
-With exact Reflex starts, the source cap divisor is 1. The game can use any eligible output slot. The [even grid](#even-grid) reserves the last available slot for the real frame, even after a late Reflex start.
+With Reflex starts or uncapped Anti-Lag input, the source cap divisor is 1. The game can use any eligible output slot. The [even grid](#even-grid) reserves the last available slot for the real frame, even after a late start.
+
+With a game-provided Anti-Lag `maxFPS` and matched input timestamps, use the smallest whole divisor from 1 through 5 whose real rate fits that ceiling. At 170 output FPS and a ceiling of 60 real FPS, the divisor is 3 and the game can start about 56.7 frames per second. When even 5 would exceed the ceiling, follow the application period and generate only as many images as the renderer can supply. A manual cap stored for fixed multipliers stays inactive in Target FPS.
 
 Without exact starts the [multiplier search](#lowest-multiplier-for-a-target) uses a minimum divisor of 2. At 170 FPS this permits up to 85 game frames per second, even with a lower limit stored for fixed multipliers. The whole-output clock still fills individual slow intervals and uses the existing recovery and timeout rules.
 
 ### Lowest multiplier for a target
 
-Without exact simulation markers, `Lowest` selects the lowest multiplier that can sustain the target. Its default range is 2× to 5×, subject to the [minimum divisor](#even-real-frame-spacing). A manual choice skips the search and respects that minimum. With exact markers the simulation clock decides how many outputs to schedule.
+Without exact starts, `Lowest` selects the lowest multiplier that can sustain the target. Its default range is 2× to 5×, subject to the [minimum divisor](#even-real-frame-spacing). A manual choice skips the search and respects that minimum. With exact markers the source clock decides how many outputs to schedule.
 
 Measure the interval between consecutive admissions. A zero interval discards the partial group. A pause over 250 ms also clears the confirmation count and the check on a recent increase. Count the first complete group of 16 intervals at startup and after a change of target or divisor. A lower target can immediately choose the smallest allowed divisor that sustains it at the old capped game rate.
 
@@ -127,7 +129,7 @@ A fixed multiplier `m` asks for `m - 1` samples, limited by the capacity of the 
 
 `resample::Grid` decides which outputs one source interval brings when a target rate is set. It keeps the last 33 source times and returns a `Batch`.
 
-The source time is the frame start reported by the Reflex beat when available. Otherwise it is entry to the game's present, before [admission](frame.md#admission). Dating a steady game only after admission can turn two 11.76 ms intervals into 15.36 and 8.16 ms, producing three outputs then one at 170 Hz. A wait can also delay the next frame of a game that starts work when the present returns. [Whole multiples](#whole-multiples) account for both effects. The source cap and release controller still run on the reservation clock.
+The source time is the matched Reflex simulation start or Anti-Lag input return when available. Otherwise it is entry to the game's present, before [admission](frame.md#admission). Dating a steady game only after admission can turn two 11.76 ms intervals into 15.36 and 8.16 ms, producing three outputs then one at 170 Hz. A wait can also delay the next frame of a game that starts work when the present returns. [Whole multiples](#whole-multiples) account for both effects. The source cap and release controller still run on the reservation clock.
 
 | Field | Meaning |
 | --- | --- |
@@ -139,7 +141,7 @@ The source time is the frame start reported by the Reflex beat when available. O
 | `span` | The length of this source interval |
 | `early` | How far the first output lies behind the earliest one that this interval could have shown. Signed |
 | `restart` | Unrelated to the outputs before it |
-| `exact` | The grid uses simulation starts. A separately capped Reflex source still uses the shorter whole-output display window. |
+| `exact` | The grid uses matched simulation or input starts. A separately capped source still uses the shorter whole-output display window. |
 
 `mean(n)` is the average over the last `min(n, available)` intervals. `target_step = trunc(1e9 / target)`.
 
@@ -156,7 +158,7 @@ A restart forgets all arrivals but this one and all state below, and shows the r
 
 ### Whole multiples
 
-This is the normal mode without exact simulation markers. Every source ends on its real frame. The game cap divisor `D` sets the expected source period. Each source can use the full provisioned capacity immediately, including while a cap change awaits confirmation. `carry` starts at zero.
+This is the normal mode without exact starts. Every source ends on its real frame. The game cap divisor `D` sets the expected source period. Each source can use the full provisioned capacity immediately, including while a cap change awaits confirmation. `carry` starts at zero.
 
 If [admission](frame.md#admission) blocks on a whole batch, the worker reports that batch's final scheduled slot. Count only the part of admission past that slot. Time before the slot can include genuine GPU work. The sample at the beginning of reservation excludes the later sleep for a present more than three intervals early. Without a blocking receive or a final slot, `wait` is zero.
 
@@ -191,7 +193,7 @@ If the current interval fits, the planned step is the target interval regardless
 
 ### Even grid
 
-This mode lays evenly spaced points over the game's own time. It applies to Reflex starts aligned with the output beat and to `FGVK_TARGET_GRID=1`. `last` is the time of the last output relative to the latest source, so it is zero or negative before a step.
+This mode lays evenly spaced points over the game's own time. It applies to simulation or input starts aligned with the output beat and to `FGVK_TARGET_GRID=1`. `last` is the time of the last output relative to the latest source, so it is zero or negative before a step.
 
 First choose the step and whether sources divide into it evenly:
 
@@ -241,7 +243,7 @@ last  = (end if points > 0, else last) - span
 
 A point is added only if it lies more than `near` after the previous source, which was already on screen, and only up to the capacity. Its sample is `point / span`.
 
-For exact simulation starts on the [even grid](#even-real-frame-spacing), keep the output count, deadlines and next grid point. Leave an empty batch empty. If the last slot held a generated image, replace it with the real image and distribute the remaining samples evenly. If the last slot already held the real image, keep the grid samples for FIFO or FIFO_RELAXED. Otherwise distribute them evenly.
+For exact starts on the [even grid](#even-real-frame-spacing), keep the output count, deadlines and next grid point. Leave an empty batch empty. If the last slot held a generated image, replace it with the real image and distribute the remaining samples evenly. If the last slot already held the real image, keep the grid samples for FIFO or FIFO_RELAXED. Otherwise distribute them evenly.
 
 Even spacing uses the [fixed plan](#fixed-plans) for `n - 1` generated samples when there are `n` outputs including the real image. A single generated image therefore represents the midpoint even when both simulation markers arrived slightly late.
 
@@ -249,9 +251,9 @@ If the outputs of a batch were not shown as planned (recovery, warm-up, a refuse
 
 ### The beat
 
-The Reflex beat aligns game starts with the output grid. A fixed-mode FPS limit, including one below 4 FPS, cannot disable the beat or add another source period.
+The shared beat aligns game starts with the output grid. A fixed-mode FPS limit, including one below 4 FPS, cannot disable the beat or add another source period.
 
-For sources with an active Reflex beat, publish the following schedule.
+For sources with a Reflex or Anti-Lag beat, publish the following schedule.
 
 ```text
 origin = latest source + last            the last output on the grid
@@ -259,7 +261,7 @@ step   = trunc(1e9 / target)
 least  = trunc(target / max(cap, 1) + 0.95)       beats from one frame to the next
 ```
 
-In FIFO and FIFO_RELAXED with a whole divisor and exact simulation starts, remember the time from simulation start to entry into present, before admission can block. After planning this batch, if that time grew by at least one source period (`step * max(least, 1)`) at the same pace, move `origin` and `last_start` to the current present entry minus the previous duration. Restart the sampling history there for the next source. This removes the stall from the next sampling interval and delays the next game start relative to the old schedule. The current batch and earlier queued outputs are unchanged. A source restart, a missing or invalid start, a different pacing path or a start already issued for a later frame breaks the comparison.
+In FIFO and FIFO_RELAXED with a whole divisor and exact starts, remember the time from the matched start to entry into present, before admission can block. After planning this batch, if that time grew by at least one source period (`step * max(least, 1)`) at the same pace, move `origin` and `last_start` to the current present entry minus the previous duration. Restart the sampling history there for the next source. This removes the stall from the next sampling interval and delays the next game start relative to the old schedule. The current batch and earlier queued outputs are unchanged. A source restart, a missing or invalid start, a different pacing path or a start already issued for a later frame breaks the comparison.
 
 The manual wake cutoff is measured in 256ths of a step, at most 16. Zero also suppresses the adaptive allowance. The wake advance and extra allowance can be scaled down separately after calculating their upper bounds. Turning off even interpolation retains measured sample positions for batches already ending on real frames. It leaves the frame count and deadlines unchanged.
 

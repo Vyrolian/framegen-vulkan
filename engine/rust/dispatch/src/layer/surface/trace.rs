@@ -305,7 +305,14 @@ enum Record {
         deviation: u64,
     },
     /// Present identity, application entry and optional Anti-Lag input timestamp.
-    Source(Tag, vk::SwapchainKHR, u64, u64, u64),
+    Source(
+        Tag,
+        vk::SwapchainKHR,
+        u64,
+        u64,
+        u64,
+        Option<super::live::Routes>,
+    ),
     Wait(Tag, Wait),
     Simulation {
         swapchain: vk::SwapchainKHR,
@@ -357,10 +364,16 @@ impl Record {
                 "framegen-vulkan: Rust pacing context={context} ordinal={ordinal} event=copy-gpu begin_ticks={begin} end_ticks={end} period_ns={period}"),
             Self::Generation { context, source, count, ticks: [begin, copy, first], period, ready } => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} source={source} event=generation-gpu count={count} source_copy_end_ticks={copy} g1_end_ticks={first} period_ns={period} worker_ready_ns={ready} source_copy_begin_ticks={begin}"),
-            Self::Source(Tag { context, source, .. }, chain, id, entered, anti_lag) => {
+            Self::Source(Tag { context, source, .. }, chain, id, entered, anti_lag, routes) => {
                 write!(file, "framegen-vulkan: Rust pacing context={context} source={source} event=source reflex_id={id} chain={} entered_ns={entered}", chain_key(chain))?;
                 if anti_lag != 0 {
                     write!(file, " anti_lag_ns={anti_lag}")?;
+                }
+                if let Some(r) = routes {
+                    write!(file, " separate_device={} anti_lag_target={}", u8::from(r.isolated), u8::from(r.anti_target))?;
+                    if let Some(count) = r.overlap {
+                        write!(file, " overlapped_submissions={count}")?;
+                    }
                 }
                 return writeln!(file);
             }
@@ -721,6 +734,7 @@ impl Trace {
             frame.reflex,
             self.arrival[0],
             0,
+            frame.routes,
         ));
     }
 
@@ -739,6 +753,7 @@ impl Trace {
                 frame.reflex,
                 frame.entered,
                 frame.anti_lag_ns,
+                frame.routes,
             ));
         }
         if frame.wait.ready != 0 {

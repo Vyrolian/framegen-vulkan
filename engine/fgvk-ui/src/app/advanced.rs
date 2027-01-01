@@ -102,9 +102,9 @@ fn isolation_unavailable(
     queue: CopyQueue,
 ) -> Option<&'static str> {
     if !gpu.contains("RADV") {
-        Some("Requires the AMD RADV driver on Wayland.")
+        Some("Requires AMD RADV on Wayland, XWayland or Gamescope.")
     } else if matches!(route, Some(Output::Graphics | Output::Dmabuf)) {
-        Some("Requires Compute output on Wayland.")
+        Some("Requires Compute output.")
     } else if matches!(queue, CopyQueue::Graphics | CopyQueue::Encode) {
         Some("Select Auto, Transfer or Compute for the frame copy queue.")
     } else {
@@ -146,6 +146,9 @@ impl App {
                     enabled(r.buffered)
                 ),
             );
+            if let Some(device) = r.device {
+                hint(ui, &device.label());
+            }
         }
 
         let mut copies = options.compatibility;
@@ -256,14 +259,45 @@ impl App {
         switch_options(ui, &mut isolate, unavailable.is_none());
         hint(
             ui,
-            unavailable
-                .unwrap_or("Uses a second Vulkan device on the same GPU for Wayland presentation."),
+            unavailable.unwrap_or(
+                "Uses a second Vulkan device on the same GPU for Wayland, XWayland or Gamescope.",
+            ),
         );
         if isolate != options.isolate_output {
             let result = self.config.set_isolate_output(gpu, isolate);
             self.report(result);
         }
+        let mut overlap = options.isolated_overlap;
+        if ui.add_enabled(unavailable.is_none() && isolate != Some(false),
+            egui::Checkbox::new(&mut overlap, "Overlap frame generation"))
+            .on_hover_text("Allow the separate device to start the next batch between two presentations. This can improve throughput or increase latency.")
+            .changed() {
+            let result = self.config.set_isolated_overlap(gpu, overlap);
+            self.report(result);
+        }
         let mut tuning = options.tuning;
+        if gpu.contains("AMD") || gpu.contains("RADV") || gpu.contains("Radeon") {
+            section(ui, "AMD Anti-Lag");
+            let mut input = options.anti_lag_target;
+            if ui
+                .add_enabled(
+                    tuning.rules.optimize_waits(),
+                    egui::Checkbox::new(&mut input, "Align game input with Target FPS"),
+                )
+                .changed()
+            {
+                let result = self.config.set_anti_lag_target(gpu, input);
+                self.report(result);
+            }
+            hint(
+                ui,
+                if tuning.rules.optimize_waits() {
+                    "Requires a game that sends Anti-Lag input and present markers. The game’s FPS cap still applies."
+                } else {
+                    "Turn on Optimize game waits to use Anti-Lag input timing."
+                },
+            );
+        }
         ui.push_id(gpu, |ui| {
             manual_pacing(ui, &mut tuning, encode, !copies, |ui, tuning| {
                 self.copy_settings(ui, settings, gpu, tuning);

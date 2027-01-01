@@ -12,6 +12,56 @@ pub struct Active {
     pub copies: CopyQueue,
     pub buffered: bool,
     pub automatic: u8,
+    pub device: Option<Device>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub separate: bool,
+    pub overlapped: Option<u64>,
+    pub anti_target: bool,
+}
+
+impl Device {
+    fn read(line: &str, context: u64) -> Option<Self> {
+        let mut words = line
+            .strip_prefix("fgvk-device-v1 ")?
+            .split_ascii_whitespace();
+        if words.next()?.parse::<u64>().ok()? != context {
+            return None;
+        }
+        let separate = match words.next()? {
+            "separate" => true,
+            "game" => false,
+            _ => return None,
+        };
+        let overlapped = match words.next()? {
+            "off" => None,
+            n if separate => Some(n.parse().ok()?),
+            _ => return None,
+        };
+        let anti_target = bit(words.next()?)?;
+        words.next().is_none().then_some(Self {
+            separate,
+            overlapped,
+            anti_target,
+        })
+    }
+
+    pub fn label(self) -> String {
+        let mut label = if self.separate {
+            String::from("Separate presentation device")
+        } else {
+            String::from("Game device")
+        };
+        if let Some(n) = self.overlapped {
+            label.push_str(&format!(" · Overlapped submissions {n}"));
+        }
+        if self.anti_target {
+            label.push_str(" · Anti-Lag input timing");
+        }
+        label
+    }
 }
 
 fn bit(s: &str) -> Option<bool> {
@@ -27,7 +77,11 @@ impl Active {
         // Several past windows may precede the current one. Never take
         // the route of a previous window when the new one lacks a report.
         let mut lines = snapshot.lines().rev();
+        let mut device = None;
         let routes = lines.find(|l| {
+            if l.starts_with("fgvk-device-v1 ") {
+                device = Some(*l);
+            }
             l.starts_with("fgvk-queues-v1 ") || l.contains("operation=pacing-profile ")
         })?;
         let mut words = routes
@@ -66,6 +120,7 @@ impl Active {
             copies,
             buffered,
             automatic,
+            device: device.and_then(|line| Device::read(line, context)),
         })
     }
 }
@@ -273,10 +328,34 @@ mod tests {
                 output: Output::Compute,
                 copies: CopyQueue::Encode,
                 buffered: false,
-                automatic: 7
+                automatic: 7,
+                device: None
             })
         );
         assert_eq!(Active::read(&format!("{snapshot}{header}\n")), None);
         assert_eq!(Active::read(&snapshot.replace("v1 5", "v1 4")), None);
+        let read = |tail| {
+            Active::read(&format!("{snapshot}fgvk-device-v1 {tail}\n"))
+                .unwrap()
+                .device
+        };
+        assert_eq!(
+            read("5 separate 8 1"),
+            Some(Device {
+                separate: true,
+                overlapped: Some(8),
+                anti_target: true
+            })
+        );
+        assert_eq!(
+            read("5 game off 0"),
+            Some(Device {
+                separate: false,
+                overlapped: None,
+                anti_target: false
+            })
+        );
+        assert_eq!(read("4 separate 1 1"), None);
+        assert_eq!(read("5 game 42 1"), None);
     }
 }

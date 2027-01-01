@@ -71,7 +71,7 @@ The `pacing_correction` key is accepted and ignored. Its `FGVK_REAL_OFFSET_US` a
 
 The spatial scaler was removed. `scaling_enabled`, `scaling_method`, `scaling_factor`, `scaling_supersampling`, and `scaling_sharpness` (and their `FGVK_SCALING_*` environment variables) are retired. They are accepted and ignored, so old files still load, and framegen-vulkan does not write them.
 
-The `gamescope_vrr_mode` and `frame_generation_refresh_threshold` keys and the `FGVK_GAMESCOPE_VRR_MODE` and `FGVK_FRAME_GENERATION_REFRESH_THRESHOLD` overrides were removed with Gamescope support. Existing files still load; the keys and overrides are ignored, and the keys are omitted when the file is next written.
+The `gamescope_vrr_mode` and `frame_generation_refresh_threshold` keys and the `FGVK_GAMESCOPE_VRR_MODE` and `FGVK_FRAME_GENERATION_REFRESH_THRESHOLD` overrides are retired. Gamescope WSI works without these settings. Existing files still load and the next write omits those keys.
 
 `[profile.handheld]` and `[profile.docked]` tables in old files are accepted and ignored.
 
@@ -112,7 +112,9 @@ If an older file has no global settings for these controls, the default profile 
 | `output_route` | `auto` | How finished frames reach the window system. `auto` tries the compute queue, then DMA-BUF, then the graphics queue. `compute` skips DMA-BUF. `dmabuf` skips compute presentation. `graphics` skips both when a private graphics queue is available. Requires restart. `FGVK_COMPUTE_PRESENT` and `FGVK_DMABUF` override it. See [Wayland output selection](#wayland-output-selection). |
 | `compatibility` | `false` | The default is **Generated frames → Direct**. Set `true` for **Copy**. With Direct the first generated frame of each real one is [drawn straight into a screen image](spec/output.md#acquiring-a-display-image-for-direct-generation) where the system allows it, and the driver's swapchain gets up to three more images for that. All other generated frames are always copied, and so are real frames. Requires restart. |
 | `copy_queue` | `"auto"` | Select `"auto"`, `"encode"` (proprietary NVIDIA), `"transfer"`, `"compute"` or `"graphics"` for frame copies with compute presentation. Restart the game to apply. Older profiles with `nvidia_transfer_queue = true` use `"transfer"` when the new key is absent. |
-| `isolate_output` | omitted | Auto and `true` allow a [separate presentation device](spec/swapchain.md#separate-presentation-device) on the same GPU for RADV Wayland compute output with Auto, Compute or Transfer copies. Set `false` to use the game's device. Restart the game to apply. |
+| `isolate_output` | omitted | Auto and `true` allow a [separate presentation device](spec/swapchain.md#separate-presentation-device) on the same GPU for RADV compute output on Wayland, XWayland and Gamescope with Auto, Compute or Transfer copies. Set `false` to use the game's device. Restart the game to apply. |
+| `isolated_overlap` | `false` | Allow one new generation submission between two presentations on the separate device. Applies at startup. |
+| `anti_lag_target` | `true` | Align input with Target FPS when a game supplies matching Anti-Lag frame IDs and optimized waits are on. Fixed multipliers keep their usual waits. Applies at startup. |
 | `buffer_copy` | omitted | Auto uses an intermediate GPU buffer on proprietary NVIDIA for compute worker copies only. `true` and `false` select buffered and image copies for the worker, including separate copy queues. Requires restart. |
 | `cadence_history` | `4` | Number of recent [frame intervals](spec/rate.md#usual-gap-between-frames) used at fixed 2× to 5×, from 1 to 32. Zero disables estimation. The effective cap still applies. Requires restart. |
 | `midpoint_history` | `4` | Number of recent [presentation durations](spec/output.md#slots) per frame type used for fixed multiplier midpoint correction, from 1 to 32. Zero disables the correction. Requires restart. |
@@ -255,7 +257,7 @@ Presentation is true FIFO. In FIFO present mode every generated and real output 
 
 ## Wayland output selection
 
-Set `FGVK_ISOLATED_OVERLAP=1` at launch to try [overlapping generation on a separate RADV device](spec/swapchain.md#separate-presentation-device). This experiment is off by default. It supports Direct and Copy, fixed 2×–5× and Target FPS, with or without a cap, in IMMEDIATE, MAILBOX, FIFO and FIFO_RELAXED. When the game is ready, the next generation can start between two outputs of the current batch. This can improve throughput under load and increase latency in lighter scenes. A compositor can still replace pending frames in MAILBOX. Optimized game waits remain independently configurable. Unset the variable to restore normal scheduling.
+Set `FGVK_ISOLATED_OVERLAP=1` at launch to try [overlapping generation on a separate RADV device](spec/swapchain.md#separate-presentation-device). This experiment is off by default. It supports Direct and Copy, fixed 2×–5× and Target FPS, with or without a cap, in IMMEDIATE, MAILBOX, FIFO and FIFO_RELAXED. When the game is ready, the next generation can start between two outputs of the current batch. This can improve throughput under load and increase latency in lighter scenes. A compositor can still replace pending frames in MAILBOX. Optimized game waits remain independently configurable. Set the variable to `0` to disable overlap or unset it to use the selected GPU’s `isolated_overlap` setting.
 
 NVIDIA Kepler and Maxwell cards, including the GTX 900 series, always use graphics output. This takes precedence over output route and copy queue settings. If a private graphics queue is unavailable, the game keeps its own presentation path.
 

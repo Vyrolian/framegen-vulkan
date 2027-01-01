@@ -27,6 +27,10 @@ pub enum Route {
 /// The application's start markers and the schedule for its next start.
 /// The caller owns synchronization and supplies the recorded start times.
 pub trait Limiter {
+    /// An independent input cap requested by the game (VK_AMD_anti_lag).
+    fn max_fps(&self) -> u32 {
+        0
+    }
     fn started(&self, marker: u64) -> Option<Time>;
     fn follow(&self, pace: Option<Pace>, learn: bool);
     fn follow_source(&self, period: u64);
@@ -161,11 +165,19 @@ impl Rate {
         profile: Profile<'_>,
         route: Route,
         source: Source,
-        link: Option<&impl Limiter>,
+        link: Option<&(impl Limiter + ?Sized)>,
         changed: impl FnOnce(f64, usize, usize),
         refresh: impl FnOnce() -> Option<f64>,
     ) -> Goal {
-        let user = profile.effective_cap();
+        let user = if profile.active()
+            && profile.startup.tuning.rules.optimize_waits()
+            && profile.resources.target != 0
+            && route == Route::Whole
+        {
+            link.map_or(0, Limiter::max_fps)
+        } else {
+            profile.effective_cap()
+        };
         let target = (profile.resources.target > 0).then(|| f64::from(profile.resources.target));
         let free = route == Route::Free && target.is_some();
         let shown = target
@@ -230,7 +242,11 @@ impl Rate {
 
     /// Publish the beat for future starts at the same point in planning as
     /// the corresponding grid update. FIFO can rebase only the next interval.
-    pub fn resample(&mut self, goal: Goal, link: Option<&impl Limiter>) -> Option<Batch> {
+    pub fn resample(
+        &mut self,
+        goal: Goal,
+        link: Option<&(impl Limiter + ?Sized)>,
+    ) -> Option<Batch> {
         // Keep planning output slots without scheduling the game's next wake.
         let link = link.filter(|_| goal.rules.optimize_waits());
         let Some(limits) = goal.limits else {

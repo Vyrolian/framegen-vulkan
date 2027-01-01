@@ -93,12 +93,20 @@ fn eligible(app: &vk::SwapchainCreateInfoKHR<'_>, wayland: bool) -> bool {
         )
 }
 
-fn nvidia_surface(wayland: bool, env: impl Fn(&str) -> Option<OsString>) -> bool {
+fn wsi_enabled(env: impl Fn(&str) -> Option<OsString>) -> bool {
     let flag = |key| env(key).is_some_and(|v| v == "1");
-    let wsi = flag("ENABLE_GAMESCOPE_WSI");
+    flag("ENABLE_GAMESCOPE_WSI") && !flag("DISABLE_GAMESCOPE_WSI")
+}
+
+/// An X11 game can present through Gamescope's private Wayland display.
+/// A nested session alone does not mean the WSI layer is enabled.
+pub(super) fn gamescope_wsi(env: impl Fn(&str) -> Option<OsString>) -> bool {
+    wsi_enabled(&env) && env("GAMESCOPE_WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
+}
+
+fn nvidia_surface(wayland: bool, env: impl Fn(&str) -> Option<OsString>) -> bool {
     if in_gamescope(&env) {
-        wsi && !flag("DISABLE_GAMESCOPE_WSI")
-            && env("FGVK_GAMESCOPE_NV_COMPUTE").is_none_or(|v| v != "0")
+        wsi_enabled(&env) && env("FGVK_GAMESCOPE_NV_COMPUTE").is_none_or(|v| v != "0")
     } else {
         wayland
     }
@@ -232,6 +240,19 @@ impl Factory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gamescope_bypass_requires_a_display_and_an_enabled_wsi_layer() {
+        let eligible = |vars: &[(&str, &str)]| {
+            gamescope_wsi(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).into()))
+        };
+        let display = ("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-0");
+        let wsi = ("ENABLE_GAMESCOPE_WSI", "1");
+        assert!(eligible(&[display, wsi]));
+        assert!(!eligible(&[display]));
+        assert!(!eligible(&[wsi]));
+        assert!(!eligible(&[display, wsi, ("DISABLE_GAMESCOPE_WSI", "1")]));
+    }
+
     #[test]
     fn native_wayland_and_gamescope_are_separate_exceptions() {
         let allowed = |wayland, vars: &[(&str, &str)]| {

@@ -84,6 +84,9 @@ pub struct Startup {
     pub buffer_copy: Option<bool>,
     /// Allow a separate logical device for RADV presentation.
     pub isolate_output: bool,
+    /// Offer the next generation a gap between isolated presentations.
+    pub isolated_overlap: bool,
+    pub anti_lag_target: bool,
     pub tuning: crate::tuning::Tuning,
 }
 

@@ -169,6 +169,12 @@ impl Profiles {
             output,
             copies,
             buffered: factory.buffered_copy(),
+            isolated: factory.display.is_some(),
+            overlap: (factory.display.is_some()
+                && std::env::var_os("FGVK_ISOLATED_OVERLAP")
+                    .map_or(options.isolated_overlap, |s| s == "1"))
+            .then_some(0),
+            anti_target: false,
             automatic: u8::from(output_auto)
                 | (u8::from(requested == CopyMode::Auto) << 1)
                 | (u8::from(options.buffer_copy.is_none()) << 2),
@@ -331,7 +337,7 @@ struct Latency {
     previous: Time,
     /// Deadline wait inside the preceding present, before the release wait.
     present_wait: u64,
-    /// End of a unique input hold in this source interval, for the trace.
+    /// End of the matched Anti-Lag input hold or a unique diagnostic sample.
     anti_lag: Time,
     /// The latest arrival, for the trace.
     wait: Wait,
@@ -463,7 +469,7 @@ pub(in crate::layer::swapchain::direct) struct Live {
     pub(in crate::layer::swapchain::direct) runtime: Runtime<'static, Generator>,
     first: Option<Arc<super::First>>,
     profiles: Profiles,
-    routes: Routes,
+    pub(in crate::layer::swapchain::direct) routes: Routes,
     selected: Option<Arc<Entry>>,
     dlls: Dlls,
     color: Color,
@@ -692,11 +698,29 @@ impl Live {
             fifo: handed.fifo,
             marker: handed.marker,
         };
+        // A matching Anti-Lag INPUT/PRESENT pair dates input, not simulation.
+        // Consume it even on a transition frame that cannot use a beat.
+        let tells = gate && self.token.tells();
+        let anti = tells
+            .then(|| self.token.anti_start(handed.at))
+            .flatten()
+            .filter(|_| {
+                p.startup.anti_lag_target
+                    && p.active()
+                    && rules.optimize_waits()
+                    && route == Route::Whole
+                    && p.resources.target != 0
+                    && self.link.reflex.is_none()
+            });
+        let timing = anti
+            .as_ref()
+            .map(|a| a as &dyn rate::Limiter)
+            .or_else(|| self.link.reflex.as_deref().map(|r| r as &dyn rate::Limiter));
         let goal = self.rate.limit(
             p,
             route,
             source,
-            self.link.reflex.as_deref(),
+            timing,
             |target, old, new| {
                 self.runtime.pacing.reset_outputs();
                 log!("framegen-vulkan: target={target} multiplier={new} previous={old}");
@@ -704,16 +728,22 @@ impl Live {
             || self.link.refresh.hz(),
         );
         self.cap = goal.cap.fps;
-        self.log_cap(goal.cap.automatic);
+        let automatic = goal.cap.automatic;
         let deadline = self.runtime.pacing.cap(now.ns(), self.cap, goal.cap.change);
         if !rules.optimize_waits() {
-            self.batch = self.rate.resample(goal, self.link.reflex.as_deref());
+            self.batch = self.rate.resample(goal, timing);
+            self.log_cap(automatic);
             let measure_rate = route == Route::Whole && self.measure_rate(self.batch.as_ref());
             return Ok(self
                 .latency
                 .cap_only(now, Time::from_ns(deadline.return_ns), measure_rate));
         }
-        let waits = self.token.active() || self.token.tells();
+        let waits = self.token.active() || tells;
+        let anti_target = anti.is_some() && goal.started.is_some();
+        if self.routes.anti_target != anti_target {
+            self.routes.anti_target = anti_target;
+            log!("framegen-vulkan: Anti-Lag Target FPS input clock={anti_target}");
+        }
         let interval = self.interval();
         let control = self.link.reflex.as_ref().map_or(Timing::None, |link| {
             let eligible = gate
@@ -726,11 +756,15 @@ impl Live {
                 && reflex::prediction_enabled();
             link.control(p.active(), goal.driver_cap(), eligible)
         });
-        let predicting = control == Timing::Prediction;
+        let predicting = control == Timing::Prediction
+            || (anti_target
+                && !handed.fifo
+                && rules[Rule::Prediction] != 0
+                && timing.is_some_and(|t| t.max_fps() == 0));
         let sleeps =
             control == Timing::Driver && self.link.reflex.as_ref().is_some_and(|r| r.sleeping());
         let holder = Holder::find(sleeps, goal.started.is_some(), waits);
-        let gated = gate && (holder == Holder::Driver || waits);
+        let gated = gate && !anti_target && (holder == Holder::Driver || waits);
         if gated {
             // The release wait holds at most three intervals.
             if let Some(wake) = catch_up(now.ns(), deadline.return_ns, interval) {
@@ -756,7 +790,7 @@ impl Live {
         self.token.set_input_hold(if predicting {
             InputHold::Prediction
         } else if gate && !holder.layer() {
-            InputHold::Reflex
+            InputHold::Beat
         } else {
             InputHold::Ordinary
         });
@@ -772,29 +806,34 @@ impl Live {
             source: self.latency.source,
         };
         self.latency.delayed += u64::from(delay > 0 || self.token.gpu.at(point, now) > release);
-        if gate {
-            self.token.set_acquire(delayed.then(|| Point {
-                deadline: release - interval,
-                ..point
-            }));
-            let marker = self.token.set_input(delayed.then_some(point), interval);
-            if previous < marker && marker <= handed.at {
-                self.latency.anti_lag = marker;
-            }
-        }
+        let started = goal.started;
         if let Some(link) = self
             .link
             .reflex
             .as_ref()
             .filter(|_| predicting || was_predicting)
         {
-            link.predict_from(
-                &self.token,
-                point.source,
-                goal.started.filter(|_| predicting),
-            );
+            link.predict_from(&self.token, point.source, started.filter(|_| predicting));
         }
-        self.batch = self.rate.resample(goal, self.link.reflex.as_deref());
+        self.batch = self.rate.resample(goal, timing);
+        self.log_cap(automatic);
+        if gate {
+            self.token.set_acquire(delayed.then(|| Point {
+                deadline: release - interval,
+                ..point
+            }));
+            let marker = self.token.publish_input(
+                (delayed || anti_target).then_some(point),
+                interval,
+                anti.as_ref().filter(|_| anti_target),
+                p.startup.tuning,
+            );
+            if anti_target {
+                self.latency.anti_lag = started.unwrap_or_default();
+            } else if previous < marker && marker <= handed.at {
+                self.latency.anti_lag = marker;
+            }
+        }
         Ok(Turn {
             arrival: release::instant(now),
             deadline: (interval > 0 && !(gate && holder.elsewhere()) && due > now)

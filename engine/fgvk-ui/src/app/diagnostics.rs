@@ -53,6 +53,9 @@ impl App {
                 "Enable Live readings in Game profiles, then start the game.",
             ),
             View::Readings(rows) => {
+                if let Some(device) = self.live.routes.and_then(|r| r.device) {
+                    hint(ui, &device.label());
+                }
                 for row in rows {
                     match row {
                         Row::Table(readings) => readings_table(

@@ -70,6 +70,8 @@ fn profile(target: u32, cap: u32) -> Profile<'static> {
             compatibility: false,
             buffer_copy: None,
             isolate_output: true,
+            isolated_overlap: false,
+            anti_lag_target: true,
             tuning: crate::tuning::Tuning::DEFAULT,
             copy_queue: CopyMode::Auto,
         },
@@ -149,9 +151,13 @@ struct Starts {
     beat: RefCell<Beat>,
     queried: Cell<bool>,
     event: Cell<[u64; 6]>,
+    max_fps: u32,
 }
 
 impl Limiter for Starts {
+    fn max_fps(&self) -> u32 {
+        self.max_fps
+    }
     fn started(&self, marker: u64) -> Option<Time> {
         self.queried.set(true);
         (marker != 0).then_some(Time::from_ns(marker))
@@ -183,6 +189,43 @@ impl Limiter for Starts {
             present.ns(),
         ]);
         self.beat.borrow_mut().follow_fifo(p, start, present)
+    }
+}
+
+#[test]
+fn input_cap_uses_whole_slots_and_leaves_the_target_unchanged() {
+    for fifo in [false, true] {
+        for (requested, divisor) in [(0, 1), (200, 1), (85, 2), (60, 3), (34, 5)] {
+            let p = profile(170, 23);
+            let mut rate = Rate::new(p.resources.multiplier);
+            let starts = Starts {
+                max_fps: requested,
+                ..Default::default()
+            };
+            for i in 0..15 {
+                let at = Time::from_ns(1_000_000_000 + i * divisor * interval(170.));
+                let source = Source {
+                    at,
+                    admitted: at,
+                    fifo,
+                    marker: at.ns() - 2_000_000,
+                    ..Source::default()
+                };
+                let goal = rate.limit(
+                    p,
+                    Route::Whole,
+                    source,
+                    Some(&starts),
+                    |_, _, _| {},
+                    || Some(240.),
+                );
+                assert_eq!(goal.cap.fps, 170. / divisor as f64);
+                assert!(goal.started.is_some());
+                let batch = rate.resample(goal, Some(&starts)).unwrap();
+                assert_eq!(batch.step_ns, interval(170.));
+                assert_eq!(starts.event.get()[3], divisor);
+            }
+        }
     }
 }
 

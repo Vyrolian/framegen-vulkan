@@ -24,7 +24,7 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 
 | Event | Fields |
 | --- | --- |
-| `source` | Source number, application entry time, Reflex frame ID and process-local swapchain key, including sources without output. An optional `anti_lag_ns` dates the end of FGVK’s Anti-Lag input wait on the host clock. |
+| `source` | Source number, application entry time, Reflex frame ID and process-local swapchain key, including sources without output. An optional `anti_lag_ns` dates the end of FGVK’s Anti-Lag input wait on the host clock. Managed sources also report `separate_device` and `anti_lag_target` (0 or 1) and the cumulative `overlapped_submissions` when enabled. |
 | `simulation` | Swapchain key, Reflex frame ID and the time when the game marked its simulation start |
 | `reflex` | Low latency, boost and shortest frame in microseconds, as they were asked for. Only when they change |
 | `wait` | What the layer's own wait knew when the source arrived, see below |
@@ -99,6 +99,8 @@ The renderer resolves live capture at instance creation. An explicit `FGVK_LIVE_
 With live capture enabled, the renderer keeps a small file in the user's runtime folder that the settings window reads. The writer selects the busiest swapchain in each one-second window and keeps separate histories for up to eight recently used swapchains. Changing the generation multiplier, including switching Off, resets that swapchain's history. A process that stops presenting marks its file as idle.
 
 A managed window can also report `fgvk-queues-v1 <context> <profile-id> <gpu-id> <output> <copies> <buffer> <auto>` immediately after its pacing summary. Profile and GPU identifiers are 64-bit FNV-1a hashes of the UTF-8 names. A missing GPU name uses zero. The renderer reports the selected route, real copy queue preference after fallback and worker buffer flag (0 or 1) at swapchain creation. The low three bits of the final field indicate Auto for output, copies and buffer respectively. Individual frames can still use fallback copies. Global settings shows the latest running route if the reported profile is in this configuration, regardless of the profile open in the editor. Only a matching GPU can override a hardware preview.
+
+An optional `fgvk-device-v1 <context> <game|separate> <off|count> <anti-target>` line follows the queue report for the same context. The count records successful submissions between presentations since swapchain creation. Zero means enabled without a successful overlap yet. The last field is 1 while matched Anti-Lag input drives Target FPS. Live readings and Global settings show only a matching report. Older snapshots omit these details.
 
 Each snapshot adds a pair of `fgvk-live-stats version=1` lines for the same context, one for `session` and one for `recent`. The latter covers the last five seconds at the writer with a ceiling of 32,768 observations. The UI checks the pair and falls back to the original summaries and `fgvk-live-latency version=2` means for older renderers. Each timing field holds median, p95 and p99 in microseconds or a dash. Session histograms use one-microsecond bins through 1,024 µs, doubling the bin width every 512 bins after that. Percentiles interpolate between adjacent ranks.
 

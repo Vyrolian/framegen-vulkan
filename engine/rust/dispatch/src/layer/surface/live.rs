@@ -37,6 +37,9 @@ pub(in crate::layer) struct Routes {
     pub copies: fgvk_policy::profile::CopyMode,
     pub buffered: bool,
     pub automatic: u8,
+    pub isolated: bool,
+    pub overlap: Option<u64>,
+    pub anti_target: bool,
 }
 
 /// One application present. `multiplier` is zero while generation is off.
@@ -418,6 +421,14 @@ impl Window {
                 u8::from(r.buffered),
                 r.automatic
             );
+            let device = if r.isolated { "separate" } else { "game" };
+            let _ = write!(out, "\nfgvk-device-v1 {} {device} ", self.context);
+            if let Some(count) = r.overlap {
+                let _ = write!(out, "{count}");
+            } else {
+                out.push_str("off");
+            }
+            let _ = write!(out, " {}", u8::from(r.anti_target));
         }
         out.push('\n');
         out
@@ -910,12 +921,15 @@ mod tests {
                 copies: CopyMode::Encode,
                 buffered: false,
                 automatic: 7,
+                isolated: true,
+                overlap: Some(23),
+                anti_target: true,
             }),
             ..Default::default()
         };
-        assert!(window
-            .summary(SECOND)
-            .ends_with("\nfgvk-queues-v1 17 42 10 Compute Encode 0 7\n"));
+        assert!(window.summary(SECOND).ends_with(
+            "\nfgvk-queues-v1 17 42 10 Compute Encode 0 7\nfgvk-device-v1 17 separate 23 1\n"
+        ));
         assert!(!Window::default().summary(SECOND).contains("fgvk-queues"));
     }
 

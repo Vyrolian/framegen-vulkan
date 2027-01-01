@@ -201,6 +201,8 @@ pub struct Advanced {
     pub copy_queue: CopyQueue,
     pub buffer_copy: Option<bool>,
     pub isolate_output: Option<bool>,
+    pub isolated_overlap: bool,
+    pub anti_lag_target: bool,
     pub tuning: crate::tuning::Tuning,
 }
 
@@ -630,6 +632,14 @@ impl Config {
         self.set_switch(gpu, "isolate_output", mode)
     }
 
+    pub fn set_isolated_overlap(&mut self, gpu: &str, enabled: bool) -> Result<(), String> {
+        self.set_switch(gpu, "isolated_overlap", Some(enabled))
+    }
+
+    pub fn set_anti_lag_target(&mut self, gpu: &str, enabled: bool) -> Result<(), String> {
+        self.set_switch(gpu, "anti_lag_target", Some(enabled))
+    }
+
     pub fn set_buffer_copy(&mut self, gpu: &str, mode: Option<bool>) -> Result<(), String> {
         self.set_switch(gpu, "buffer_copy", mode)
     }
@@ -892,6 +902,14 @@ fn read_advanced(table: &dyn TableLike) -> Advanced {
             .and_then(Item::as_bool)
             .unwrap_or(false),
         isolate_output: table.get("isolate_output").and_then(Item::as_bool),
+        isolated_overlap: table
+            .get("isolated_overlap")
+            .and_then(Item::as_bool)
+            .unwrap_or(false),
+        anti_lag_target: table
+            .get("anti_lag_target")
+            .and_then(Item::as_bool)
+            .unwrap_or(true),
         buffer_copy: table.get("buffer_copy").and_then(Item::as_bool),
         tuning: crate::advanced::tuning(table),
         copy_queue: match table.get("copy_queue").and_then(Item::as_str) {
@@ -1712,6 +1730,8 @@ name='Auto'
         config.set_copy_queue(b, CopyQueue::Transfer).unwrap();
         config.set_compatibility(b, true).unwrap();
         config.set_isolate_output(b, Some(false)).unwrap();
+        config.set_isolated_overlap(b, true).unwrap();
+        config.set_anti_lag_target(b, false).unwrap();
         config
             .set_tuning(b, crate::tuning::Tuning::DEFAULT)
             .unwrap();
@@ -1730,6 +1750,8 @@ name='Auto'
         assert!(second.compatibility);
         assert_eq!(first.isolate_output, None);
         assert_eq!(second.isolate_output, Some(false));
+        assert!(first.anti_lag_target && !first.isolated_overlap);
+        assert!(!second.anti_lag_target && second.isolated_overlap);
         assert_eq!(second.copy_queue, CopyQueue::Transfer);
         assert_eq!(second.tuning, crate::tuning::Tuning::DEFAULT);
         assert_eq!(second.buffer_copy, Some(true));

@@ -10,14 +10,11 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
-use x11rb::{
-    connection::RequestConnection as _,
-    protocol::{
-        dri3::{self, ConnectionExt as _},
-        present::{self, ConnectionExt as _},
-        randr::{ConnectionExt as _, ModeFlag},
-        xproto::ConnectionExt as _,
-    },
+use x11rb::protocol::{
+    dri3::{self, ConnectionExt as _},
+    present::{self, ConnectionExt as _},
+    randr::{ConnectionExt as _, ModeFlag},
+    xproto::ConnectionExt as _,
 };
 
 type Failure = Box<dyn Error>;
@@ -38,9 +35,16 @@ pub(super) fn start(window: u32) -> Arc<Refresh> {
 /// How long the creation of a swapchain waits for the X server.
 const LIMIT: Duration = Duration::from_millis(100);
 
-/// Whether the X server takes sync objects with the images of one window.
+/// Two independent answers from one bounded probe of this window's X server.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct Capabilities {
+    pub syncobj: bool,
+    pub xwayland: bool,
+}
+
+/// Do not wait for the X server on every frame.
 #[derive(Default)]
-pub(super) struct Explicit {
+pub(super) struct Probe {
     asked: Mutex<Asked>,
     answered: Condvar,
 }
@@ -50,18 +54,19 @@ enum Asked {
     #[default]
     No,
     Running,
-    Known(bool),
+    Known(Capabilities),
 }
 
-impl Explicit {
-    pub(super) fn get(self: &Arc<Self>, window: u32) -> bool {
-        self.ask(LIMIT, move || match syncobj(window) {
+impl Probe {
+    pub(super) fn get(self: &Arc<Self>, window: u32) -> Capabilities {
+        self.ask(LIMIT, move || match capabilities(window) {
             Ok(offered) => Some(offered),
             Err(e) => {
-                log!("framegen-vulkan: x11 explicit sync unknown: {e}");
+                log!("framegen-vulkan: x11 capabilities unknown: {e}");
                 None
             }
         })
+        .unwrap_or_default()
     }
 
     /// The server can be slow, or serve only the thread that creates the
@@ -70,11 +75,9 @@ impl Explicit {
     fn ask(
         self: &Arc<Self>,
         limit: Duration,
-        ask: impl FnOnce() -> Option<bool> + Send + 'static,
-    ) -> bool {
-        let Ok(mut asked) = self.asked.lock() else {
-            return false;
-        };
+        ask: impl FnOnce() -> Option<Capabilities> + Send + 'static,
+    ) -> Option<Capabilities> {
+        let mut asked = self.asked.lock().ok()?;
         if matches!(*asked, Asked::No) {
             let cell = self.clone();
             let started = outputs::detached(move || {
@@ -85,13 +88,19 @@ impl Explicit {
                 cell.answered.notify_all();
             });
             if !started {
-                return false;
+                return None;
             }
             *asked = Asked::Running;
         }
         let running = |asked: &mut Asked| matches!(asked, Asked::Running);
-        let waited = self.answered.wait_timeout_while(asked, limit, running);
-        waited.is_ok_and(|(asked, _)| matches!(*asked, Asked::Known(true)))
+        let (asked, _) = self
+            .answered
+            .wait_timeout_while(asked, limit, running)
+            .ok()?;
+        match *asked {
+            Asked::Known(answer) => Some(answer),
+            _ => None,
+        }
     }
 }
 
@@ -100,27 +109,46 @@ impl Explicit {
 fn a_slow_x_server_never_holds_up_a_swapchain() {
     use std::sync::mpsc;
     let long = Duration::from_secs(60);
-    let window = Arc::<Explicit>::default();
+    let window = Arc::<Probe>::default();
     let (answer, slow) = mpsc::channel();
     // No answer yet. The next swapchain does not ask a second time.
-    assert!(!window.ask(Duration::ZERO, move || slow.recv().ok()));
-    assert!(!window.ask(Duration::ZERO, || unreachable!()));
-    answer.send(true).unwrap();
-    assert!(window.ask(long, || unreachable!()));
-    assert!(window.ask(Duration::ZERO, || unreachable!()));
+    let result = Capabilities {
+        xwayland: true,
+        syncobj: false,
+    };
+    assert_eq!(window.ask(Duration::ZERO, move || slow.recv().ok()), None);
+    assert_eq!(window.ask(Duration::ZERO, || unreachable!()), None);
+    answer.send(result).unwrap();
+    assert_eq!(window.ask(long, || unreachable!()), Some(result));
+    assert_eq!(window.ask(Duration::ZERO, || unreachable!()), Some(result));
     // A failed question can be asked again.
-    let window = Arc::<Explicit>::default();
-    assert!(!window.ask(long, || None));
-    assert!(window.ask(long, || Some(true)));
-    let window = Arc::<Explicit>::default();
-    assert!(!window.ask(long, || Some(false)));
-    assert!(!window.ask(long, || unreachable!()));
+    let window = Arc::<Probe>::default();
+    assert_eq!(window.ask(long, || None), None);
+    assert_eq!(window.ask(long, move || Some(result)), Some(result));
+    let window = Arc::<Probe>::default();
+    let native = Capabilities {
+        xwayland: false,
+        syncobj: true,
+    };
+    assert_eq!(window.ask(long, move || Some(native)), Some(native));
+    assert_eq!(window.ask(long, || unreachable!()), Some(native));
+}
+
+fn capabilities(window: u32) -> Result<Capabilities, Failure> {
+    let (conn, _) = x11rb::connect(None)?;
+    // Check the window on this connection. An inherited WAYLAND_DISPLAY
+    // alone says nothing about the X server the application is using.
+    let server = conn.query_extension(b"XWAYLAND")?;
+    conn.get_geometry(window)?.reply()?;
+    Ok(Capabilities {
+        xwayland: server.reply()?.present,
+        syncobj: syncobj(&conn, window)?,
+    })
 }
 
 /// Mesa's X11 swapchains synchronize explicitly by the same rule, on drivers
 /// that can export timeline semaphores.
-fn syncobj(window: u32) -> Result<bool, Failure> {
-    let (conn, _) = x11rb::connect(None)?;
+fn syncobj(conn: &impl x11rb::connection::Connection, window: u32) -> Result<bool, Failure> {
     for extension in [dri3::X11_EXTENSION_NAME, present::X11_EXTENSION_NAME] {
         if conn.extension_information(extension)?.is_none() {
             return Ok(false);

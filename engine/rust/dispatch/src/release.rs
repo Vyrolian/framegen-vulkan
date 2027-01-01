@@ -20,6 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod anti_lag;
+pub(crate) use anti_lag::Matched;
+
 const ACTIVATION: u32 = 2;
 /// D3D12 queues three frames by default. Allow for scheduling jitter.
 const OUTSTANDING: u32 = 6;
@@ -95,6 +98,7 @@ struct Input {
     open: u64,
     /// A single Anti-Lag input return since the previous present, for diagnostics only.
     anti_lag: Time,
+    starts: anti_lag::Inputs,
     /// Presents since it last told. None if it never did.
     untold: Option<u32>,
 }
@@ -125,7 +129,7 @@ impl Returns {
 #[repr(u32)]
 pub(crate) enum InputHold {
     Ordinary = 0,
-    Reflex,
+    Beat,
     Prediction,
 }
 
@@ -224,10 +228,27 @@ impl Owner {
     /// driver lets it. `interval` is the shortest time between two, or zero.
     /// A timestamp is available only for one outstanding start. vkd3d-proton
     /// can report several starts before either present.
+    #[cfg(test)]
     pub fn set_input(&self, next: Option<Point>, interval: u64) -> Time {
+        self.publish_input(next, interval, None, Default::default())
+    }
+
+    pub(crate) fn publish_input(
+        &self,
+        next: Option<Point>,
+        interval: u64,
+        timing: Option<&Matched>,
+        tuning: fgvk_policy::tuning::Tuning,
+    ) -> Time {
         let mut input = lock(&self.input);
         let marker = std::mem::take(&mut input.anti_lag);
         let matched = input.open == 1 && input.next.is_some() && next.is_some();
+        if next.is_none() {
+            input.starts = anti_lag::Inputs::default();
+        } else {
+            let enabled = input.untold.is_some();
+            input.starts.publish(timing.filter(|_| enabled), tuning);
+        }
         (input.next, input.interval) = (next, interval);
         input.open = input.open.saturating_sub(1);
         input.untold = input.untold.map(|n| n.saturating_add(1));
@@ -256,7 +277,12 @@ impl Owner {
 
     /// Hold the application until it should read the input of its next frame,
     /// but not only until before `limit`.
+    #[cfg(test)]
     pub fn hold_input(&self, limit: Time) {
+        self.hold_anti_lag(limit, None, 0)
+    }
+
+    pub(crate) fn hold_anti_lag(&self, limit: Time, frame: Option<u64>, cap: u32) {
         self.kinds.fetch_or(INPUT, Relaxed);
         // It can begin a frame before it presents the ones before. When one of
         // those arrives, the time for this frame is known better.
@@ -267,7 +293,9 @@ impl Owner {
                 source: next.source + input.open,
             })
         };
-        let returned = self.gpu.follow(point, Time::NEVER);
+        let returned = frame
+            .and_then(|_| self.on_beat(limit, cap))
+            .unwrap_or_else(|| self.gpu.follow(point, Time::NEVER));
         let last = self.gpu.last().map(|(source, _)| source);
         let mut input = lock(&self.input);
         // The GPU has nothing left to do, and the frames before this one did
@@ -282,6 +310,9 @@ impl Owner {
         };
         if idle && returned.slept != Slept::Not {
             input.open = 0;
+        }
+        if input.untold.is_some() && input.next.is_some() {
+            input.starts.note(frame, returned.at, cap);
         }
         input.open += 1;
         drop(input);
@@ -788,7 +819,7 @@ mod tests {
         let gate = Gate::new();
         let owner = Arc::new(Owner::default());
         token(&gate, &owner, 2, 50, 0);
-        owner.set_input_hold(InputHold::Reflex);
+        owner.set_input_hold(InputHold::Beat);
         assert!(!owner.predicting_input());
         assert!(wait(&gate, 2, 5, at(8)).is_none());
         assert!(gate.is_empty());

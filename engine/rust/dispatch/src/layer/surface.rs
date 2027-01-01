@@ -31,7 +31,7 @@ type Surfaces = HashMap<vk::SurfaceKHR, Origin>;
 #[derive(Clone)]
 enum Origin {
     Wayland(Option<Observer>, Arc<Refresh>, Option<Arc<Binding>>),
-    X11(u32, Arc<x11::Explicit>, Option<Arc<Binding>>),
+    X11(u32, Arc<x11::Probe>, Option<Arc<Binding>>),
 }
 
 #[derive(Clone, Default)]
@@ -68,7 +68,11 @@ impl Origins {
 
     /// Whether the X server takes sync objects with the images of this window.
     pub(super) fn x11_syncobj(&self, surface: vk::SurfaceKHR) -> bool {
-        matches!(self.origin(surface), Some(Origin::X11(window, sync, _)) if sync.get(window))
+        matches!(self.origin(surface), Some(Origin::X11(window, sync, _)) if sync.get(window).syncobj)
+    }
+
+    pub(super) fn xwayland(&self, surface: vk::SurfaceKHR) -> bool {
+        matches!(self.origin(surface), Some(Origin::X11(window, server, _)) if server.get(window).xwayland)
     }
 
     pub fn wayland(&self, surface: vk::SurfaceKHR) -> bool {

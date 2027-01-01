@@ -89,7 +89,7 @@ impl Display {
     pub(in crate::layer::swapchain) fn handle(&self) -> vk::Device {
         self.device.handle()
     }
-    fn open(game: &Arc<Factory>, copy_family: Option<u32>) -> Result<Arc<Self>> {
+    fn open(game: &Arc<Factory>, copy_family: Option<u32>, khr_release: bool) -> Result<Arc<Self>> {
         let (parent, physical) = game.parent.ok_or(UNSUPPORTED)?;
         let cb = parent.callbacks.ok_or(UNSUPPORTED)?;
         let make = cb.make.ok_or(UNSUPPORTED)?;
@@ -123,14 +123,30 @@ impl Display {
                 .iter()
                 .any(|e| e.extension_name_as_c_str().ok() == Some(n))
         };
+        let (maintenance, release_name) = if khr_release && has(c"VK_KHR_swapchain_maintenance1") {
+            (
+                c"VK_KHR_swapchain_maintenance1",
+                c"vkReleaseSwapchainImagesKHR",
+            )
+        } else {
+            (
+                c"VK_EXT_swapchain_maintenance1",
+                c"vkReleaseSwapchainImagesEXT",
+            )
+        };
         let mut names = vec![
             khr::external_memory_fd::NAME.as_ptr(),
             khr::external_semaphore_fd::NAME.as_ptr(),
             khr::swapchain::NAME.as_ptr(),
-            c"VK_EXT_swapchain_maintenance1".as_ptr(),
+            maintenance.as_ptr(),
             c"VK_KHR_swapchain_mutable_format".as_ptr(),
         ];
-        let matrices = game.backend.as_ref().is_some_and(|b| b.matrices());
+        let backend = game.backend.as_ref().ok_or(UNSUPPORTED)?;
+        let matrices = backend.matrices();
+        let subgroup_required = backend.subgroup_required();
+        if subgroup_required && has(c"VK_EXT_subgroup_size_control") {
+            names.push(c"VK_EXT_subgroup_size_control".as_ptr());
+        }
         if matrices {
             names.push(khr::cooperative_matrix::NAME.as_ptr());
         }
@@ -146,6 +162,8 @@ impl Display {
         }
         if has(c"VK_KHR_calibrated_timestamps") {
             names.push(c"VK_KHR_calibrated_timestamps".as_ptr());
+        } else if has(c"VK_EXT_calibrated_timestamps") {
+            names.push(c"VK_EXT_calibrated_timestamps".as_ptr());
         }
         if names
             .iter()
@@ -166,7 +184,7 @@ impl Display {
         }
         if props.features.shader_storage_image_extended_formats == 0
             || props.features.shader_storage_image_write_without_format == 0
-            || sizes.subgroup_size_control == 0
+            || (subgroup_required && sizes.subgroup_size_control == 0)
         {
             return Err(UNSUPPORTED);
         }
@@ -190,13 +208,15 @@ impl Display {
             .queue_create_infos(&qs)
             .enabled_features(&features)
             .push_next(&mut timeline)
-            .push_next(&mut subgroup)
             .push_next(&mut m);
+        if subgroup_required {
+            info = info.push_next(&mut subgroup);
+        }
+        if matrices || backend.fp16() {
+            info = info.push_next(&mut f16);
+        }
         if matrices {
-            info = info
-                .push_next(&mut f16)
-                .push_next(&mut model)
-                .push_next(&mut matrix);
+            info = info.push_next(&mut model).push_next(&mut matrix);
         }
         let mut control = vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default()
             .image_compression_control(true);
@@ -275,7 +295,7 @@ impl Display {
                 |n| resolve(n).map_or(ptr::null(), |p| p as *const _),
                 device,
             );
-            let Some(release) = resolve(c"vkReleaseSwapchainImagesEXT") else {
+            let Some(release) = resolve(release_name) else {
                 close(device, ptr::null(), d.fp_v1_0().destroy_device);
                 return Err(UNSUPPORTED);
             };
@@ -337,14 +357,17 @@ impl Factory {
             || self.transport().is_some()
             || !backend.isolate_output()
             || !self.support.radv()
-            || !state.origins.wayland(app.surface)
+            || !(state.origins.wayland(app.surface)
+                || (state.origins.known(app.surface)
+                    && super::route::gamescope_wsi(|key| std::env::var_os(key)))
+                || state.origins.xwayland(app.surface))
         {
             return None;
         }
         let game = state.factory.as_ref()?;
         let copy_family = self.families.separate_copy().then(|| self.families.copy());
         let display = if app.old_swapchain.is_null() {
-            match Display::open(game, copy_family) {
+            match Display::open(game, copy_family, state.release_khr.is_some()) {
                 Ok(owner) => owner,
                 Err(error) => {
                     log!("framegen-vulkan: separate presentation device unavailable ({error:?}), using game device");

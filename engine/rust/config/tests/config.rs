@@ -143,6 +143,8 @@ fn renderer_settings_follow_the_physical_gpu_while_game_choices_stay_on_the_prof
         cadence_history=1
         allow_fp16=false
         [gpu_settings.Other]
+        isolated_overlap=true
+        anti_lag_target=false
         output_route='graphics'
         buffer_copy=false
         [gpu_settings.Empty]
@@ -174,6 +176,10 @@ fn renderer_settings_follow_the_physical_gpu_while_game_choices_stay_on_the_prof
     assert_eq!(a.startup.buffer_copy, None);
     assert!(!a.startup.isolate_output);
     assert!(b.startup.isolate_output && default.startup.isolate_output);
+    assert!(b.startup.isolated_overlap);
+    assert!(!b.startup.anti_lag_target);
+    assert!(!a.startup.isolated_overlap && !default.startup.isolated_overlap);
+    assert!(a.startup.anti_lag_target && default.startup.anti_lag_target);
     assert_eq!(b.startup.buffer_copy, Some(false));
     assert_eq!(b.startup.output, Output::Graphics);
     assert_eq!(b.startup.copy_queue, CopyMode::Auto);

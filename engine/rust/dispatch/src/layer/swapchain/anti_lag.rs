@@ -57,7 +57,7 @@ struct State {
     /// The swapchains that can generate, the newest last.
     owners: Vec<Weak<Owner>>,
     /// The layer holds the application, and the driver has been told.
-    taken: bool,
+    taken: Option<Weak<Owner>>,
     /// When the application last read its input.
     previous: Time,
 }
@@ -90,16 +90,25 @@ impl AntiLag {
         // SAFETY: null, or live for the call.
         let on = unsafe { data.as_ref() }.filter(|d| d.mode != OFF && !refused());
         let Some(on) = on else {
-            self.lock().taken = false;
+            let previous = {
+                let mut state = self.lock();
+                state.previous = Time::ZERO;
+                state.taken.take().and_then(|owner| owner.upgrade())
+            };
+            if let Some(owner) = previous {
+                owner.anti_off();
+            }
             let off = if refused() { &off } else { data };
             // SAFETY: the caller's own arguments, or the same with the mode off.
             return unsafe { lower(device, off) };
         };
         // SAFETY: null, or live for the call.
-        let stage = unsafe { on.presentation.as_ref() }.map(|p| p.stage);
-        if stage == Some(STAGE_PRESENT) {
-            // It only says that a present follows.
-            if !self.lock().taken {
+        let marker = unsafe { on.presentation.as_ref() };
+        if let Some(present) = marker.filter(|p| p.stage == STAGE_PRESENT) {
+            let owner = self.lock().taken.as_ref().and_then(Weak::upgrade);
+            if let Some(owner) = owner.filter(|o| !o.retired()) {
+                owner.anti_present(present.frame);
+            } else {
                 // SAFETY: the caller's own arguments.
                 unsafe { lower(device, data) };
             }
@@ -114,16 +123,30 @@ impl AntiLag {
             .filter_map(Weak::upgrade)
             .find(|o| !o.retired());
         let (held, cap) = owner.as_ref().map_or((false, 0), |o| o.told());
-        let taken = std::mem::replace(&mut state.taken, held);
+        // A very slow cap exceeds the bounded layer hold. Leave it to the driver.
+        let held = held && fgvk_policy::beat::supports_cap(on.max_fps);
+        let taken = state.taken.take().and_then(|old| old.upgrade());
+        let same = taken
+            .as_ref()
+            .zip(owner.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+        if let Some(old) = taken.filter(|_| !held || !same) {
+            old.anti_off();
+        }
+        state.taken = owner.as_ref().filter(|_| held).map(Arc::downgrade);
         let shortest = SECOND.checked_div(on.max_fps.into()).unwrap_or(0);
-        let limit = state.previous + shortest;
+        let limit = if state.previous == Time::ZERO {
+            Time::ZERO
+        } else {
+            state.previous + shortest
+        };
         drop(state);
         if let Some(owner) = owner.filter(|_| held) {
-            if !taken {
+            if !same {
                 // SAFETY: a valid structure of this extension.
                 unsafe { lower(device, &off) };
             }
-            owner.hold_input(limit);
+            owner.hold_anti_lag(limit, marker.map(|p| p.frame), on.max_fps);
         } else {
             // The driver holds the application to the layer's cap as well.
             let capped = Data {
@@ -218,6 +241,40 @@ mod tests {
         drop(token);
         update(&anti_lag, 1, 0, None);
         assert_eq!(sent(), [(1, 0)]);
+    }
+
+    #[test]
+    fn only_a_matched_pair_reaches_the_target_clock_and_off_clears_the_hold() {
+        use fgvk_policy::rate::Limiter;
+        let (anti_lag, token) = (AntiLag::default(), Token::default());
+        anti_lag.track(&token);
+        present(&token, now());
+        update(&anti_lag, 1, 85, Some(0));
+        assert!(token.anti_start(now()).is_none());
+        update(&anti_lag, 1, 85, Some(STAGE_PRESENT));
+        let input = token.anti_start(now()).unwrap();
+        assert_eq!(input.max_fps(), 85);
+        assert!(input.started(0).is_some());
+        assert!(token.anti_start(now()).is_none());
+        assert_eq!(sent(), [(OFF, 0)]);
+        present(&token, now());
+        update(&anti_lag, 1, 0, Some(0));
+        update(&anti_lag, 1, 0, Some(STAGE_PRESENT));
+        update(&anti_lag, OFF, 0, None);
+        assert!(token.anti_start(now()).is_none());
+        assert!(!token.tells());
+        assert_eq!(sent(), [(OFF, 0)]);
+    }
+
+    #[test]
+    fn driver_keeps_limits_longer_than_the_layer_hold() {
+        let (anti_lag, token) = (AntiLag::default(), Token::default());
+        anti_lag.track(&token);
+        present(&token, now());
+        update(&anti_lag, 1, 2, Some(0));
+        update(&anti_lag, 1, 2, Some(STAGE_PRESENT));
+        assert_eq!(sent(), [(1, 2), (1, 2)]);
+        assert!(token.anti_start(now()).is_none());
     }
 
     #[test]
