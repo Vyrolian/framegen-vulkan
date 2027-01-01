@@ -617,6 +617,42 @@ fn panel(session: &str, recent: &str) -> Vec<Row> {
 }
 
 #[test]
+fn unreliable_display_hides_only_empty_display_series() {
+    let missing = || Period {
+        submission: Submission {
+            unreliable: true,
+            midpoint: Some([8, 39, 986]),
+            multi: None,
+        },
+        copy: Some([367, 411, 443]),
+        ..Default::default()
+    };
+    let rows = table([missing(), missing()]);
+    assert!(rows
+        .iter()
+        .any(|r| r.label == "Submission midpoint error — median" && r.recent == "8 µs"));
+    assert!(rows.iter().any(|r| r.label == "Real GPU copy — median"));
+    for label in ["Midpoint error", "Real frame gap change", "Present latency"] {
+        assert!(!rows.iter().any(|r| r.label.starts_with(label)));
+    }
+    let mut recovered = missing();
+    recovered.submission.unreliable = false;
+    recovered.midpoint = Some([70, 120, 190]);
+    recovered.gap = Some([100, 300, 600]);
+    recovered.simulation = Some([16000, 17000, 20000]);
+    let rows = table([missing(), recovered]);
+    for label in [
+        "Midpoint error",
+        "Real frame gap change",
+        "Simulation latency",
+    ] {
+        assert!(rows
+            .iter()
+            .any(|r| r.label.starts_with(label) && r.session == "—" && r.recent != "—"));
+    }
+}
+
+#[test]
 fn submission_stats_are_optional_and_match_the_context() {
     let rows = panel(
         &format!("{STATS}\nfgvk-live-submit version=1 context=17 session unreliable=1 midpoint=12,123,456 multi=-"),

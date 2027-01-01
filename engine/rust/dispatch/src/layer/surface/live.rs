@@ -255,13 +255,13 @@ impl Latency {
         };
     }
 
-    fn presented(&mut self, tag: Tag, request: Request, at: u64, now: u64) {
+    fn presented(&mut self, tag: Tag, request: Request, at: u64, now: u64) -> [Option<u64>; 2] {
         if tag.context != self.context
             || tag.source < self.first
             || request.clock == 0
             || at < request.clock
         {
-            return;
+            return [None; 2];
         }
         let source = self.sources[tag.source as usize % HISTORY];
         if source.context != tag.context
@@ -269,31 +269,30 @@ impl Latency {
             || source.entered == 0
             || source.entered > request.at
         {
-            return;
+            return [None; 2];
         }
         // Both presentation times share the compositor's clock. Bridge it to
         // the host clock at the midpoint of the interval around its sample.
         let screen = (at - request.clock) as f64 + request.span as f64 / 2.0;
         let output = usize::from(tag.generated != 0);
         self.expire(now);
-        self.add(
-            now,
-            APPLICATION + output,
-            screen + (request.at - source.entered) as f64,
-        );
-        if source.simulation != 0 {
-            self.add(
-                now,
-                SIMULATION + output,
-                screen + (request.at - source.simulation) as f64,
-            );
+        let application = screen + (request.at - source.entered) as f64;
+        self.add(now, APPLICATION + output, application);
+        let simulation =
+            (source.simulation != 0).then(|| screen + (request.at - source.simulation) as f64);
+        if let Some(ns) = simulation {
+            self.add(now, SIMULATION + output, ns);
+        }
+        // The ordered statistics reader decides whether the timestamps of
+        // this output are usable. The legacy means above retain both roles.
+        if output == 0 {
+            [simulation, Some(application)].map(|ns| ns.map(|v| v.round() as u64))
+        } else {
+            [None; 2]
         }
     }
 
     fn add(&mut self, now: u64, series: usize, ns: f64) {
-        if matches!(series, SIMULATION | APPLICATION) {
-            self.stats.latency(now, series == SIMULATION, ns);
-        }
         if self.samples.len() == ROLLING {
             self.pop();
         }
@@ -560,13 +559,10 @@ impl Readings {
             } => {
                 if let Some(latency) = self.latencies.iter_mut().find(|l| l.context == tag.context)
                 {
-                    // Both values use the compositor's clock. An image cannot
-                    // have appeared before we even requested its feedback.
-                    if at < request.clock {
-                        latency.stats.unreliable(now);
-                    }
-                    latency.stats.feedback(now, request.id, Some((at, flags)));
-                    latency.presented(tag, request, at, now);
+                    let times = latency.presented(tag, request, at, now);
+                    latency
+                        .stats
+                        .answer(now, request.id, Some((at, flags)), request.clock, times);
                 }
                 self.line(format_args!(
                     "event=presented feedback={} presented_ns={at} refresh_ns={refresh} flags={flags}",

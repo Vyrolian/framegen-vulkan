@@ -138,7 +138,7 @@ pub(crate) fn readings_table(
                 .ceil()
         };
         let room = (ui.available_width() - 12.0).max(0.0);
-        let column = measure("000000 ms", TextStyle::Monospace).min(room * 0.235);
+        let column = (measure("Unreliable", TextStyle::Monospace) + 1.0).min(room * 0.32);
         let name = readings
             .iter()
             .map(|r| measure(&r.label, TextStyle::Body))
@@ -222,6 +222,7 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
                 &[
                     line("Game FPS", "84.19", "153.47"),
                     line("Real frame gap change — median", "1.05 ms", "0.21 ms"),
+                    line("Display timing", "Unreliable", "Unreliable"),
                 ],
                 ["Session", "Last 5 s"],
                 "",
@@ -229,6 +230,16 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
         });
         // A headless layout test has no GPU to receive the font atlas.
         result.textures_delta.clear();
+        let warnings = result
+            .shapes
+            .iter()
+            .filter(|s| {
+                matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == "Unreliable" && !t.galley.elided
+                )
+            })
+            .count();
+        assert_eq!(warnings, 2, "truncated display status at width {width}");
         let position = |value: &str| {
             result
                 .shapes

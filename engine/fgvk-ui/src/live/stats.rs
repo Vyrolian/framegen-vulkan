@@ -155,7 +155,8 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
     if session.shown.is_none() || recent.shown.is_none() && recent.output.is_some() {
         add("Submitted FPS",periods.map(|p|fps(p.output)),"Output present calls per second. Display feedback is unavailable for part of this period.",false,false);
     }
-    if periods.iter().any(|p| p.submission.unreliable) {
+    let unreliable = periods.iter().any(|p| p.submission.unreliable);
+    if unreliable {
         let quality = |p: &Period| {
             if !p.submission.unreliable {
                 "—"
@@ -201,20 +202,22 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
     }
     if session.midpoint.is_some()
         || recent.midpoint.is_some()
-        || session.multi.is_none() && session.submission.multi.is_none()
+        || !unreliable && session.multi.is_none() && session.submission.multi.is_none()
     {
         series("Midpoint error",periods.map(|p|p.midpoint),micros,"Absolute distance of a generated frame from halfway between its two displayed real neighbours.");
     }
     if session.multi.is_some() || recent.multi.is_some() {
         series("Generated spacing error",periods.map(|p|p.multi),micros,"With multiple generated frames between displayed real frames, distance from each evenly spaced position.");
     }
-    series(
-        "Real frame gap change",
-        periods.map(|p| p.gap),
-        millis,
-        "Absolute change between consecutive gaps in displayed real frames.",
-    );
-    if session.simulation.is_some() {
+    if !unreliable || periods.iter().any(|p| p.gap.is_some()) {
+        series(
+            "Real frame gap change",
+            periods.map(|p| p.gap),
+            millis,
+            "Absolute change between consecutive gaps in displayed real frames.",
+        );
+    }
+    if periods.iter().any(|p| p.simulation.is_some()) {
         series(
             "Simulation latency",
             periods.map(|p| p.simulation),
@@ -222,7 +225,11 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
             "Reflex simulation start to the display time of the real frame.",
         );
     }
-    if session.simulation.is_none() || recent.simulation.is_none() && recent.application.is_some() {
+    if !unreliable && session.simulation.is_none()
+        || periods
+            .iter()
+            .any(|p| p.simulation.is_none() && p.application.is_some())
+    {
         series("Present latency",periods.map(|p|p.application),latency,"Application vkQueuePresentKHR entry to the display time of the real frame. No simulation marker is needed.");
     }
     series("Real GPU copy",periods.map(|p|p.copy),copy,"GPU timestamps from the transfer stage to the end of the real frame copy. Excludes CPU time and generated frames.");

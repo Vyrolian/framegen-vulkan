@@ -32,16 +32,25 @@ struct Histogram {
 }
 
 impl Histogram {
-    fn add(&mut self, ns: u64) {
+    fn bin(ns: u64) -> usize {
         let us = ns.saturating_add(500) / 1000;
         let shift = us.max(1).ilog2().saturating_sub(9);
         let rounded = (us + ((1 << shift) / 2)) >> shift;
-        let bin = rounded as usize + 512 * shift as usize;
+        rounded as usize + 512 * shift as usize
+    }
+
+    fn add(&mut self, ns: u64) {
+        let bin = Self::bin(ns);
         if bin >= self.bins.len() {
             self.bins.resize(bin + 1, 0);
         }
         self.bins[bin] += 1;
         self.count += 1;
+    }
+
+    fn remove(&mut self, ns: u64) {
+        self.bins[Self::bin(ns)] -= 1;
+        self.count -= 1;
     }
 
     fn percentiles(&self) -> Option<[u64; 3]> {
@@ -177,10 +186,6 @@ impl Period {
         for index in range {
             let key = SERIES[index];
             let series = &self.timings[index];
-            if self.unreliable && matches!(index, MID | MULTI | GAP | SIM | APP) {
-                let _ = write!(out, " {key}=-");
-                continue;
-            }
             let _ = match series.percentiles() {
                 Some([a, b, c]) => write!(out, " {key}={a},{b},{c}"),
                 None => write!(out, " {key}=-"),
@@ -194,6 +199,9 @@ struct Pending {
     id: u64,
     tag: Tag,
     entered: u64,
+    flags: u32,
+    early: bool,
+    latency: [Option<u64>; 2],
     // A discarded output has no on-screen time.
     result: Option<Option<u64>>,
 }
@@ -277,6 +285,9 @@ pub(super) struct Stats {
     sequence: Sequence,
     submitted: Sequence,
     last_shown: Option<u64>,
+    display_flags: Option<u32>,
+    run_samples: usize,
+    last_bad: Option<u64>,
     last_output: u64,
     copies: VecDeque<u64>,
     early_copies: VecDeque<(u64, u64)>,
@@ -301,6 +312,7 @@ impl Stats {
             self.recent.pop_front();
         }
         self.recent.push_back((now, sample));
+        self.run_samples = (self.run_samples + 1).min(ROLLING);
     }
 
     pub(super) fn game(&mut self, now: u64, entered: u64) {
@@ -375,13 +387,6 @@ impl Stats {
         }
     }
 
-    pub(super) fn latency(&mut self, now: u64, simulation: bool, ns: f64) {
-        self.add(
-            now,
-            Sample::Timing(if simulation { SIM } else { APP }, ns.round() as u64),
-        );
-    }
-
     pub(super) fn skipped(&mut self, now: u64, source: u64, count: usize) {
         // Feedback for earlier sources may still be pending. Apply the skip
         // only as the ordered reader reaches this source.
@@ -406,6 +411,9 @@ impl Stats {
             id,
             tag,
             entered: now,
+            flags: 0,
+            early: false,
+            latency: [None; 2],
             result: None,
         });
     }
@@ -417,16 +425,64 @@ impl Stats {
         self.expired.push_back(id);
     }
 
-    pub(super) fn unreliable(&mut self, now: u64) {
-        self.add(now, Sample::Unreliable);
+    // Exclude the suspect part of the current window without losing earlier
+    // periods. Only the snapshot writer touches the histogram and ring.
+    fn usable(&mut self, now: u64, p: &Pending, at: u64) -> bool {
+        let flags = p.flags & (1 | 8);
+        if self
+            .display_flags
+            .replace(flags)
+            .is_some_and(|last| last != flags)
+        {
+            self.last_shown = None;
+            self.last_bad = None;
+            self.run_samples = 0;
+        }
+        let backwards = self.last_shown.replace(at).is_some_and(|last| at <= last);
+        if self
+            .last_bad
+            .is_some_and(|bad| now.saturating_sub(bad) >= 5 * SECOND)
+        {
+            self.last_bad = None;
+        }
+        if p.early || backwards {
+            if self.last_bad.replace(now).is_none() {
+                self.expire(now);
+                for (_, sample) in self.recent.iter_mut().rev().take(self.run_samples) {
+                    if let Sample::Timing(metric @ (MID | MULTI | GAP | SIM | APP), ns) = *sample {
+                        self.session.timings[metric].remove(ns);
+                        *sample = Sample::Unreliable;
+                    }
+                }
+                self.sequence = Sequence::default();
+            }
+            self.add(now, Sample::Unreliable);
+        }
+        self.last_bad.is_none()
     }
 
     pub(super) fn feedback(&mut self, now: u64, id: u64, shown: Option<(u64, u32)>) {
+        self.answer(now, id, shown, 0, [None; 2]);
+    }
+
+    pub(super) fn answer(
+        &mut self,
+        now: u64,
+        id: u64,
+        shown: Option<(u64, u32)>,
+        clock: u64,
+        latency: [Option<u64>; 2],
+    ) {
         if let Some(p) = self
             .pending
             .iter_mut()
             .find(|p| p.id == id && p.result.is_none())
         {
+            if let Some((at, flags)) = shown {
+                p.flags = flags;
+                p.early = at < clock;
+                p.latency = latency;
+            }
             p.result = Some(shown.map(|(at, _)| at));
         } else if let Some(index) = self.expired.iter().position(|&old| old == id) {
             self.expired.remove(index);
@@ -454,8 +510,13 @@ impl Stats {
             if let Some(shown) = p.result {
                 // Compare in request order, never in callback arrival order.
                 if let Some(at) = shown {
-                    if self.last_shown.replace(at).is_some_and(|last| at <= last) {
-                        self.unreliable(now);
+                    if !self.usable(now, &p, at) {
+                        continue;
+                    }
+                    for (metric, value) in [SIM, APP].into_iter().zip(p.latency) {
+                        if let Some(ns) = value {
+                            self.add(now, Sample::Timing(metric, ns));
+                        }
                     }
                 }
                 while self.incomplete.front().is_some_and(|&n| n < p.tag.source) {
@@ -665,6 +726,49 @@ mod tests {
         s.write(&mut out, 6 * SECOND, 11);
         assert!(out.contains("session unreliable=1"));
         assert!(out.contains("recent unreliable=0 midpoint=-"));
+    }
+
+    #[test]
+    fn bad_feedback_preserves_earlier_modes_and_recovers_in_the_same_mode() {
+        let mut s = Stats::default();
+        let answer = |s: &mut Stats, i: u64, now: u64, flags: u32, early: bool| {
+            let at = i * MS;
+            s.request(now, tag(i, 0), i);
+            s.answer(
+                now,
+                i,
+                Some((at, flags)),
+                if early { at + 1 } else { at - 1 },
+                [None, Some(at)],
+            );
+        };
+        answer(&mut s, 1, MS, 15, false);
+        answer(&mut s, 2, MS, 6, false);
+        answer(&mut s, 3, 7 * SECOND, 6, false);
+        answer(&mut s, 4, 7 * SECOND, 14, false);
+        answer(&mut s, 5, 7 * SECOND, 14, true);
+        assert_eq!(s.session.timings[APP].count, 3);
+        assert_eq!(s.session.shown.count, 5);
+        let mut text = String::new();
+        s.write(&mut text, 7 * SECOND, 11);
+        assert!(text
+            .lines()
+            .next()
+            .unwrap()
+            .contains("application=2000,2900,2980"));
+        assert!(text
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("application=3000,3000,3000"));
+        answer(&mut s, 6, 8 * SECOND, 14, false);
+        assert_eq!(s.session.timings[APP].count, 3);
+        answer(&mut s, 7, 12 * SECOND, 14, false);
+        assert_eq!(s.session.timings[APP].count, 4);
+        answer(&mut s, 8, 12 * SECOND, 14, true);
+        assert_eq!(s.session.timings[APP].count, 3);
+        answer(&mut s, 9, 12 * SECOND, 15, false);
+        assert_eq!(s.session.timings[APP].count, 4);
     }
 
     #[test]
