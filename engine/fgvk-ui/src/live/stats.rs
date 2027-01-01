@@ -28,6 +28,7 @@ pub(crate) struct Host {
 
 #[derive(Default)]
 pub(crate) struct AntiLag {
+    pub counts: Option<[u64; 2]>,
     pub submit: Percentiles,
     pub screen: Percentiles,
 }
@@ -110,20 +111,49 @@ pub(super) fn parse(line: &str) -> Option<(usize, Period)> {
 
 pub(super) fn anti_lag(line: &str) -> Option<(usize, u64, AntiLag)> {
     let mut fields = line
-        .strip_prefix("fgvk-live-antilag version=1 ")?
+        .strip_prefix("fgvk-live-antilag ")?
         .split_ascii_whitespace();
+    let counted = match fields.next()? {
+        "version=1" => false,
+        "version=2" => true,
+        _ => return None,
+    };
     let context = fields.next()?.strip_prefix("context=")?.parse().ok()?;
     let index = match fields.next()? {
         "session" => 0,
         "recent" => 1,
         _ => return None,
     };
+    let counts = if counted {
+        Some([
+            fields
+                .next()?
+                .strip_prefix("submit_count=")?
+                .parse::<u64>()
+                .ok()?,
+            fields
+                .next()?
+                .strip_prefix("screen_count=")?
+                .parse::<u64>()
+                .ok()?,
+        ])
+    } else {
+        None
+    };
     let submit = triple(fields.next()?.strip_prefix("submit=")?)?;
     let screen = triple(fields.next()?.strip_prefix("screen=")?)?;
-    fields
-        .next()
-        .is_none()
-        .then_some((index, context, AntiLag { submit, screen }))
+    if counts.is_some_and(|[a, b]| (a > 0) != submit.is_some() || (b > 0) != screen.is_some()) {
+        return None;
+    }
+    fields.next().is_none().then_some((
+        index,
+        context,
+        AntiLag {
+            submit,
+            screen,
+            counts,
+        },
+    ))
 }
 
 pub(super) fn host(line: &str) -> Option<(usize, u64, Host)> {
@@ -311,14 +341,6 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
             "Absolute change between consecutive gaps in displayed real frames.",
         );
     }
-    if periods.iter().any(|p| p.anti_lag.submit.is_some()) {
-        series("Anti-Lag to submit (est.)", periods.map(|p| p.anti_lag.submit), latency,
-            "From the end of FGVK’s Anti-Lag input wait to the real frame’s present call to the driver. Includes game rendering. The input call is matched by order, without a frame ID. Excludes display time.");
-    }
-    if periods.iter().any(|p| p.anti_lag.screen.is_some()) {
-        series("Anti-Lag to screen (est.)", periods.map(|p| p.anti_lag.screen), latency,
-            "From the end of FGVK’s Anti-Lag input wait to the real frame’s reported display time. Matched by order. Excludes mouse and panel latency. Only reliable display timestamps count.");
-    }
     if periods.iter().any(|p| p.simulation.is_some()) {
         series(
             "Simulation latency",
@@ -335,6 +357,26 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
         series("Present latency",periods.map(|p|p.application),latency,"Application vkQueuePresentKHR entry to the display time of the real frame. No simulation marker is needed.");
     }
     series("Real GPU copy",periods.map(|p|p.copy),copy,"GPU timestamps from the transfer stage to the end of the real frame copy. Excludes CPU time and generated frames.");
+    for (index, endpoint, data, detail) in [
+        (0, "submit", periods.map(|p| p.anti_lag.submit),
+         "End of the Anti-Lag input wait to the real frame’s present call. Includes game rendering. Without frame IDs, one input between game presents gives an estimate."),
+        (1, "screen", periods.map(|p| p.anti_lag.screen),
+         "End of the Anti-Lag input wait to the real frame’s reported display time. Requires reliable display timestamps. Excludes mouse and panel latency."),
+    ] {
+        if data.iter().all(Option::is_none) {
+            continue;
+        }
+        let counts = periods.map(|p| p.anti_lag.counts.map(|n| n[index]));
+        if counts.iter().any(Option::is_some) {
+            add(&format!("Anti-Lag {endpoint} samples"), counts.map(|n|value(n,|n|n.to_string())),
+                "Usable estimates in this period. A few samples may cover only a brief stretch. The p95 and p99 readings require at least 20 and 100 samples respectively.", false,true);
+        }
+        for (i,(label,minimum)) in [("median",1),("p95",20),("p99",100)].into_iter().enumerate() {
+            add(&format!("Anti-Lag to {endpoint} (est.) — {label}"),
+                [0,1].map(|j| value(data[j].filter(|_| counts[j].is_none_or(|n| n>=minimum)).map(|d| d[i]),latency)),
+                detail, i==0, i==0 && counts.iter().all(Option::is_none));
+        }
+    }
     add(
         "Lost frames",
         periods.map(|p| value(p.lost, |n| n.to_string())),

@@ -701,17 +701,16 @@ impl Live {
         // A matching Anti-Lag INPUT/PRESENT pair dates input, not simulation.
         // Consume it even on a transition frame that cannot use a beat.
         let tells = gate && self.token.tells();
-        let anti = tells
-            .then(|| self.token.anti_start(handed.at))
-            .flatten()
-            .filter(|_| {
-                p.startup.anti_lag_target
-                    && p.active()
-                    && rules.optimize_waits()
-                    && route == Route::Whole
-                    && p.resources.target != 0
-                    && self.link.reflex.is_none()
-            });
+        let input = tells.then(|| self.token.anti_start(handed.at)).flatten();
+        let paired = input.as_ref().and_then(release::Schedule::matched_time);
+        let anti = input.filter(|_| {
+            p.startup.anti_lag_target
+                && p.active()
+                && rules.optimize_waits()
+                && route == Route::Whole
+                && p.resources.target != 0
+                && self.link.reflex.is_none()
+        });
         let timing = anti
             .as_ref()
             .map(|a| a as &dyn rate::Limiter)
@@ -739,7 +738,7 @@ impl Live {
                 .cap_only(now, Time::from_ns(deadline.return_ns), measure_rate));
         }
         let waits = self.token.active() || tells;
-        let anti_target = anti.is_some() && goal.started.is_some();
+        let anti_target = anti.is_some();
         if self.routes.anti_target != anti_target {
             self.routes.anti_target = anti_target;
             log!("framegen-vulkan: Anti-Lag Target FPS input clock={anti_target}");
@@ -763,7 +762,7 @@ impl Live {
                 && timing.is_some_and(|t| t.max_fps() == 0));
         let sleeps =
             control == Timing::Driver && self.link.reflex.as_ref().is_some_and(|r| r.sleeping());
-        let holder = Holder::find(sleeps, goal.started.is_some(), waits);
+        let holder = Holder::find(sleeps, goal.started.is_some() || anti_target, waits);
         let gated = gate && !anti_target && (holder == Holder::Driver || waits);
         if gated {
             // The release wait holds at most three intervals.
@@ -798,7 +797,6 @@ impl Live {
             predicting || delayed && rules[Rule::Prediction] != 0,
             interval,
         );
-        let previous = self.latency.previous;
         self.latency
             .arrived(&self.token, now, handed, slowest, rules, feedback);
         let point = Point {
@@ -825,14 +823,11 @@ impl Live {
             let marker = self.token.publish_input(
                 (delayed || anti_target).then_some(point),
                 interval,
-                anti.as_ref().filter(|_| anti_target),
+                anti.as_ref(),
                 p.startup.tuning,
+                handed.at,
             );
-            if anti_target {
-                self.latency.anti_lag = started.unwrap_or_default();
-            } else if previous < marker && marker <= handed.at {
-                self.latency.anti_lag = marker;
-            }
+            self.latency.anti_lag = paired.unwrap_or(marker);
         }
         Ok(Turn {
             arrival: release::instant(now),

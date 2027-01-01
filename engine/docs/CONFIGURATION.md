@@ -92,7 +92,7 @@ If the game sees a GPU the settings window cannot detect, enter the exact Vulkan
 
 **Overlap frame generation** lets the separate device start the next batch between two presentations. It can help a busy GPU keep up but can add latency in lighter scenes. It defaults to on.
 
-**AMD Anti-Lag → Align game input with Target FPS** is on by default. In games that send matching Anti-Lag input and present markers, FGVK times the next input read against the output schedule. The game’s own Anti-Lag FPS limit still applies. Turning this setting off keeps the ordinary Anti-Lag wait and uses present times for Target FPS. **Optimize game waits** controls whether FGVK takes over the wait at all.
+**AMD Anti-Lag → Align game input with Target FPS** is on by default. FGVK times the next Anti-Lag input read on the Target FPS clock. With matching input and present IDs, it also uses the input time to place generated frames. Without IDs, it uses the game’s present times for placement. The game’s own Anti-Lag FPS limit still applies. Turning this setting off keeps the ordinary Anti-Lag wait and uses present times for Target FPS. **Optimize game waits** controls whether FGVK takes over the wait at all.
 
 Under **Global settings → Manual pacing**, expand a group to adjust its [individual controls](CONFIGURATION-REFERENCE.md#manual-pacing). Switches use checkboxes. A scrollbar appears when a dropdown has more choices than fit in the menu. Switching modes keeps each mode’s values. Hover over a control to see its effect. A changed group shows a count. Each changed control has its own Reset button.
 

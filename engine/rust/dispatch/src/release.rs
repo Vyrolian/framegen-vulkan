@@ -21,7 +21,7 @@ use std::{
 };
 
 mod anti_lag;
-pub(crate) use anti_lag::Matched;
+pub(crate) use anti_lag::Schedule;
 
 const ACTIVATION: u32 = 2;
 /// D3D12 queues three frames by default. Allow for scheduling jitter.
@@ -96,11 +96,42 @@ struct Input {
     interval: u64,
     /// Frames that began and were not presented yet.
     open: u64,
-    /// A single Anti-Lag input return since the previous present, for diagnostics only.
-    anti_lag: Time,
     starts: anti_lag::Inputs,
     /// Presents since it last told. None if it never did.
     untold: Option<u32>,
+}
+
+impl Input {
+    fn point(&self, limit: Time) -> Option<Point> {
+        self.next.map(|next| Point {
+            deadline: (next.deadline + self.open * self.interval).max(limit),
+            source: next.source + self.open,
+        })
+    }
+
+    /// New information about outstanding work may refine this release.
+    /// A later frame cannot take the place of the one already asleep.
+    fn follow(&self, reserved: Point, limit: Time) -> Option<Point> {
+        let revised = self.point(limit)?;
+        Some(if revised.source > reserved.source {
+            reserved
+        } else {
+            revised
+        })
+    }
+
+    fn account_return(&mut self, reserved: Point, last: Option<u64>, slept: Slept) {
+        let Some(next) = self.next else { return };
+        // A present that crossed the reserved slot already consumed the
+        // lead. Charging it again would delay the following input.
+        if next.source > reserved.source {
+            return;
+        }
+        if last.is_some_and(|source| source >= next.source) && slept != Slept::Not {
+            self.open = 0;
+        }
+        self.open += 1;
+    }
 }
 
 /// One present consumes both observations. The last return dates the
@@ -226,23 +257,22 @@ impl Owner {
 
     /// The application presented, and its next frame starts here, or where the
     /// driver lets it. `interval` is the shortest time between two, or zero.
-    /// A timestamp is available only for one outstanding start. vkd3d-proton
-    /// can report several starts before either present.
     #[cfg(test)]
     pub fn set_input(&self, next: Option<Point>, interval: u64) -> Time {
-        self.publish_input(next, interval, None, Default::default())
+        self.publish_input(next, interval, None, Default::default(), now())
     }
 
     pub(crate) fn publish_input(
         &self,
         next: Option<Point>,
         interval: u64,
-        timing: Option<&Matched>,
+        timing: Option<&Schedule>,
         tuning: fgvk_policy::tuning::Tuning,
+        entry: Time,
     ) -> Time {
         let mut input = lock(&self.input);
-        let marker = std::mem::take(&mut input.anti_lag);
-        let matched = input.open == 1 && input.next.is_some() && next.is_some();
+        let marker = input.starts.estimate(entry);
+        let matched = input.next.is_some() && next.is_some();
         if next.is_none() {
             input.starts = anti_lag::Inputs::default();
         } else {
@@ -279,42 +309,32 @@ impl Owner {
     /// but not only until before `limit`.
     #[cfg(test)]
     pub fn hold_input(&self, limit: Time) {
+        self.told();
         self.hold_anti_lag(limit, None, 0)
     }
 
     pub(crate) fn hold_anti_lag(&self, limit: Time, frame: Option<u64>, cap: u32) {
         self.kinds.fetch_or(INPUT, Relaxed);
-        // It can begin a frame before it presents the ones before. When one of
-        // those arrives, the time for this frame is known better.
-        let point = || {
+        let (reserved, beat) = {
             let input = lock(&self.input);
-            input.next.map(|next| Point {
-                deadline: (next.deadline + input.open * input.interval).max(limit),
-                source: next.source + input.open,
-            })
+            let Some(point) = input.point(limit) else {
+                return;
+            };
+            (point, input.starts.running())
         };
-        let returned = frame
-            .and_then(|_| self.on_beat(limit, cap))
-            .unwrap_or_else(|| self.gpu.follow(point, Time::NEVER));
+        let returned = beat
+            .then(|| self.on_beat(reserved, limit, cap, frame.is_none()))
+            .flatten()
+            .unwrap_or_else(|| {
+                self.gpu
+                    .follow(|| lock(&self.input).follow(reserved, limit), Time::NEVER)
+            });
         let last = self.gpu.last().map(|(source, _)| source);
         let mut input = lock(&self.input);
-        // The GPU has nothing left to do, and the frames before this one did
-        // not come in all that time. They never will.
-        let idle = last >= input.next.map(|next| next.source);
-        // A second input before present invalidates the association even
-        // when idle recovery below discards the old count.
-        input.anti_lag = if input.open == 0 {
-            returned.at
-        } else {
-            Time::ZERO
-        };
-        if idle && returned.slept != Slept::Not {
-            input.open = 0;
-        }
+        input.account_return(reserved, last, returned.slept);
         if input.untold.is_some() && input.next.is_some() {
             input.starts.note(frame, returned.at, cap);
         }
-        input.open += 1;
         drop(input);
         self.went_on(returned);
     }
@@ -962,6 +982,26 @@ mod tests {
         assert!(second.owner.is_some());
         assert_eq!(second.at, at(7 * MS));
         assert!(gate.is_empty());
+    }
+
+    #[test]
+    fn a_present_cannot_move_a_sleeping_input_to_the_next_frame() {
+        let point = |n| Point {
+            source: n,
+            deadline: Time::from_ns(n * 31_250_000),
+        };
+        let mut input = Input {
+            next: Some(point(1)),
+            interval: 31_250_000,
+            ..Default::default()
+        };
+        let first = input.point(Time::ZERO).unwrap();
+        input.next = Some(point(2));
+        assert_eq!(input.follow(first, Time::ZERO), Some(first));
+        input.account_return(first, None, Slept::Deadline);
+        assert_eq!(input.point(Time::ZERO), Some(point(2)));
+        input.next = None;
+        assert_eq!(input.follow(first, Time::ZERO), None);
     }
 
     #[test]

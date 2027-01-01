@@ -191,13 +191,12 @@ impl Period {
         let _ = write!(out, "fgvk-live-host version=1 context={context} {period} mid={} multi={} gap_count={} latency={}",
             self.timings[MID].count, self.timings[MULTI].count, self.timings[GAP].count, self.timings[APP].count);
         self.series(out, SUBMIT_GAP..ANTI_LAG_SUBMIT);
-        if self.timings[ANTI_LAG_SUBMIT].count != 0 || self.timings[ANTI_LAG_SCREEN].count != 0 {
-            let _ = write!(
-                out,
-                "fgvk-live-antilag version=1 context={context} {period}"
-            );
-            self.series(out, ANTI_LAG_SUBMIT..SERIES.len());
-        }
+        let _ = write!(
+            out,
+            "fgvk-live-antilag version=2 context={context} {period} submit_count={} screen_count={}",
+            self.timings[ANTI_LAG_SUBMIT].count, self.timings[ANTI_LAG_SCREEN].count
+        );
+        self.series(out, ANTI_LAG_SUBMIT..SERIES.len());
     }
 
     fn series(&self, out: &mut String, range: std::ops::Range<usize>) {
@@ -631,7 +630,7 @@ mod tests {
         );
         let mut out = String::new();
         s.write(&mut out, 8 * MS, 11);
-        assert!(out.contains("fgvk-live-antilag version=1 context=11 recent submit=3000,3000,3000 screen=6000,6000,6000"));
+        assert!(out.contains("fgvk-live-antilag version=2 context=11 recent submit_count=1 screen_count=1 submit=3000,3000,3000 screen=6000,6000,6000"));
         s.request(9 * MS, tag(3, 0), 3);
         s.answer(10 * MS, 3, Some((8 * MS, 6)), 9 * MS, [None; 3]);
         assert_eq!(s.session.timings[ANTI_LAG_SCREEN].count, 0);

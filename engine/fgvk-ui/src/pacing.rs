@@ -623,6 +623,10 @@ impl Log {
         let spread = |kind| Some(self.spread(kind, period)?.map(|ns| (ns + 500) / 1000));
         Period {
             anti_lag: live::AntiLag {
+                counts: Some(
+                    [Timing::AntiLagSubmit, Timing::AntiLagScreen]
+                        .map(|kind| self.timing(kind, period).len() as u64),
+                ),
                 submit: spread(Timing::AntiLagSubmit),
                 screen: spread(Timing::AntiLagScreen),
             },
@@ -963,6 +967,7 @@ pub(crate) mod tests {
         let period = log.period(&all);
         assert_eq!(period.host.display_counts, Some([0, 0, 2, 6]));
         assert_eq!(period.host.delay, Some([2000; 3]));
+        assert_eq!(period.anti_lag.counts, Some([15, 6]));
         assert_eq!(period.anti_lag.submit, Some([9000; 3]));
         assert_eq!(period.anti_lag.screen, Some([10000; 3]));
         assert_eq!(log.timing(Timing::AntiLagSubmit, &all).len(), 15);

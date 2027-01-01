@@ -154,6 +154,22 @@ impl Beat {
         self.pace = (pace.step_ns > 0).then_some(Rhythm::Grid(pace));
     }
 
+    /// With no frame IDs, the input thread owns the phase and the producer
+    /// only supplies the rate. A present cannot spend an input slot or
+    /// overwrite one that was reserved while that present was being planned.
+    pub fn follow_input(&mut self, mut pace: Pace, last_input: Time) {
+        if let Some(Rhythm::Grid(previous)) = self.pace.filter(|_| self.last.is_some()) {
+            if previous.step_ns == pace.step_ns {
+                pace.origin = previous.origin;
+                self.follow(pace);
+                return;
+            }
+        }
+        pace.origin = last_input;
+        self.last = Some(last_input);
+        self.follow(pace);
+    }
+
     /// A frame that stalls after simulation started can reach present just
     /// before the next start. FIFO cannot drain a burst at full refresh.
     /// Move the next start and the sampling grid together, after planning the
@@ -225,13 +241,34 @@ impl Beat {
         predicted: Time,
         markers: &MarkerDelay,
     ) -> Time {
+        self.predicted(now, predicted, markers, false)
+    }
+
+    /// Unmarked Anti-Lag uses the measured divisor. Honor its minimum even
+    /// when a GPU forecast suggests a later input slot.
+    pub fn start_near_input_prediction(
+        &mut self,
+        now: Time,
+        predicted: Time,
+        markers: &MarkerDelay,
+    ) -> Time {
+        self.predicted(now, predicted, markers, true)
+    }
+
+    fn predicted(
+        &mut self,
+        now: Time,
+        predicted: Time,
+        markers: &MarkerDelay,
+        input: bool,
+    ) -> Time {
         let previous = self.last;
         let ordinary = self.start_with_markers(now, markers);
         let (Some(Rhythm::Grid(p)), Some(slot)) = (self.pace, self.last) else {
             return ordinary;
         };
         let step = p.step_ns;
-        if p.least != 1 || predicted <= ordinary || predicted.since(now) > MOST {
+        if (!input && p.least != 1) || predicted <= ordinary || predicted.since(now) > MOST {
             return ordinary;
         }
         let distance = predicted.since(slot);
@@ -306,6 +343,24 @@ mod predicted_starts {
         assert_eq!(clock.start(Time::ZERO), Time::ZERO);
         clock
     }
+    #[test]
+    fn only_input_cadence_can_follow_a_prediction_with_a_measured_divisor() {
+        let delay = MarkerDelay::default();
+        let now = Time::from_ns(STEP);
+        let later = Time::from_ns(4 * STEP);
+        let mut input = grid(STEP, 3);
+        let mut paired = input;
+        assert_eq!(
+            paired.start_near_prediction(now, later, &delay).ns(),
+            3 * STEP
+        );
+        assert_eq!(input.start_near_input_prediction(now, later, &delay), later);
+        assert_eq!(
+            input.start_near_input_prediction(later, later, &delay).ns(),
+            7 * STEP
+        );
+    }
+
     #[test]
     fn forecast_can_be_later_than_a_reachable_start() {
         let markers = MarkerDelay::default();

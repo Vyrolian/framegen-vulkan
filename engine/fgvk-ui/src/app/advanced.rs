@@ -292,7 +292,7 @@ impl App {
             hint(
                 ui,
                 if tuning.rules.optimize_waits() {
-                    "Requires a game that sends Anti-Lag input and present markers. The game’s FPS cap still applies."
+                    "Requires Anti-Lag input calls. Without frame IDs, FGVK uses game present times to space frames. The game’s FPS cap still applies."
                 } else {
                     "Turn on Optimize game waits to use Anti-Lag input timing."
                 },

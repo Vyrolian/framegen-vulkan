@@ -90,13 +90,15 @@ If a present ends early with an error, the point stays set, and the next blockin
 
 **Why the driver cannot do it.** The driver counts one frame from one `vkQueuePresentKHR` to the next. With generated frames it sees two or more for each frame of the game, takes a frame for half as long as it is or less, and lets the game go far too early.
 
-For [diagnostics](diagnostics.md#live-readings) the layer retains the return time already measured by the hold. It consumes that time once when setting the next release point. Both points must be active, with a single outstanding input and no intervening second input. The return must follow the previous present's admission and precede or coincide with entry to this present. This ordering estimates the association when a game supplies no frame ID. This estimate is for diagnostics only.
+For [diagnostics](diagnostics.md#live-readings) the layer uses a matching frame ID when available. Without IDs it queues up to 16 return times. At each game present it consumes the returns through the time of entry, retaining later returns for the next present even if they arrived before admission. Only one return in the interval, at most a second old, supplies an estimate. The number of open frames does not establish a match. Both release points must be active. This estimate never dates a source for interpolation.
 
-With `anti_lag_target` on, the worker can instead match INPUT to PRESENT by frame index, including zero. The swapchain remembers the last 16 outstanding input returns with their application caps. A match belongs to one present only. Duplicates, ambiguity, future returns, returns older than one second and missing markers cannot drive the [target beat](rate.md#the-beat). Turning Anti-Lag off clears the pending inputs and clock.
+With `anti_lag_target` on, the worker can use a match between INPUT and PRESENT by frame index, including zero. The swapchain remembers the last 16 outstanding input returns with their application caps. A match belongs to one present only. Duplicates, ambiguity, future returns, returns older than one second and missing markers cannot drive the [target beat](rate.md#the-beat). Turning Anti-Lag off clears the pending inputs and clock.
 
 When a pair is available and the ordinary Target FPS grid is active, the return occupies the same place in the planner as a Reflex simulation start. The next input chooses one release slot. For an uncapped non-FIFO source with prediction enabled, the shared GPU predictor can select a later slot closer to its forecast. FIFO uses the same rebasing as Reflex. Anti-Lag has no separate simulation marker, so only the normal wake cutoff applies. Reflex headroom and marker-delay adjustments have no effect here.
 
-The game's minimum interval and the chosen slot are combined into one deadline. No CPU lock is held during the sleep. With earlier sources still open, an unmarked call, a changed game cap or no usable beat, keep the ordinary release calculation below. Limits under 4 FPS exceed the bounded hold and stay with the driver.
+When the application supplies input alone, the [target beat](rate.md#the-beat) controls only the next wake. Game present entry remains the source time. An input call reserves its slot independently of the thread submitting presents. Changing between paired and input-only calls resets the clock and pending associations.
+
+The game's minimum interval and the chosen slot are combined into one deadline. No CPU lock is held during the sleep. Use the ordinary release calculation below when a paired call still has earlier sources open, the game cap changes, the marker mode changes or the beat is unavailable. Limits under 4 FPS exceed the bounded hold and stay with the driver.
 
 **Who holds.** The call goes to the newest tracked swapchain of the device that has not retired. A thread can still have a reference to a retired swapchain from its last present. If none remain eligible, the driver handles the call.
 
@@ -110,13 +112,13 @@ With `FGVK_REFLEX=0` the driver always gets the mode "off", and the layer does n
 
 A game that made the call since its sixth latest present **tells**. The layer then holds it nowhere else: its present does not wait for the deadline, it is not held at the end of its present or in an acquire, and none of its other waits become [tokens](#tokens).
 
-**Which frame begins.** A game with several threads begins a frame before it has presented the one before. The layer counts these *open* frames. A call that returns adds one, and a present takes one off, but never below zero.
+**Which frame begins.** A game with several threads begins a frame before it has presented the one before. The layer counts these *open* frames. A call that returns adds one unless the producer has already advanced past its reserved point. A present takes one off, down to zero.
 
 ```text
 release = min(max(deadline + open * interval, previous + 1 / maxFPS, hold(present + 1 + open)), start + 250 ms)
 ```
 
-`deadline` is the one for the first frame after the latest present, `interval` the shortest time between two frames, and `previous` the time at which the last call returned. The game [sleeps](#the-sleep) until then. A present that arrives while it sleeps wakes it too, and the release is taken again with the new values. That also corrects a count that is too low: a present that arrives now cannot be the one of the frame that is still held.
+`deadline` is the one for the first frame after the latest present, `interval` the shortest time between two frames, and `previous` the time at which the last call returned. The game [sleeps](#the-sleep) until then. A present can wake this wait and refine the deadline for the reserved source. If the next source has advanced past the reservation, keep the original deadline and source. Disabling the release point cancels the hold.
 
 A count that is too high comes from a frame that began and was never presented, for example in a loading screen. The game shall not wait for it more than once. So if a call has slept, and the GPU has finished everything that was presented, then the open frames are forgotten before this one is counted: they had the time of the whole sleep to arrive, and the GPU has run dry without them.
 

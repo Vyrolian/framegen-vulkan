@@ -78,7 +78,7 @@ The multiplier and the grid for a source use the same known refresh rate. Before
 
 Target FPS favors a whole number of outputs per real frame. Any game or GPU stall can still change individual intervals. Fixed multipliers and the explicit `FGVK_TARGET_GRID=1` override have their own rules.
 
-With Reflex starts or uncapped Anti-Lag input, the source cap divisor is 1. The game can use any eligible output slot. The [even grid](#even-grid) reserves the last available slot for the real frame, even after a late start.
+With Reflex starts or uncapped paired Anti-Lag input, the source cap divisor is 1. The game can use any eligible output slot. The [even grid](#even-grid) reserves the last available slot for the real frame, even after a late start.
 
 With a game-provided Anti-Lag `maxFPS` and matched input timestamps, use the smallest whole divisor from 1 through 5 whose real rate fits that ceiling. At 170 output FPS and a ceiling of 60 real FPS, the divisor is 3 and the game can start about 56.7 frames per second. When even 5 would exceed the ceiling, follow the application period and generate only as many images as the renderer can supply. A manual cap stored for fixed multipliers stays inactive in Target FPS.
 
@@ -260,6 +260,8 @@ origin = latest source + last            the last output on the grid
 step   = trunc(1e9 / target)
 least  = trunc(target / max(cap, 1) + 0.95)       beats from one frame to the next
 ```
+
+For Anti-Lag input without frame IDs the input thread owns the phase. It anchors the first slot to the latest input return, keeps the phase across presents at the same target and uses the measured divisor for `least`. A rate update preserves any slot the input thread has already reserved. The GPU forecast can choose a later slot on this grid when prediction is enabled outside FIFO and the game specifies no cap. If the application cap requires more than five output slots, the input clock uses the application period. Output interpolation still uses the game’s present entries.
 
 In FIFO and FIFO_RELAXED with a whole divisor and exact starts, remember the time from the matched start to entry into present, before admission can block. After planning this batch, if that time grew by at least one source period (`step * max(least, 1)`) at the same pace, move `origin` and `last_start` to the current present entry minus the previous duration. Restart the sampling history there for the next source. This removes the stall from the next sampling interval and delays the next game start relative to the old schedule. The current batch and earlier queued outputs are unchanged. A source restart, a missing or invalid start, a different pacing path or a start already issued for a later frame breaks the comparison.
 
