@@ -70,8 +70,6 @@ In **Target FPS**, set the FPS you want on screen. FGVK chooses how many frames 
 
 Open **Global settings** and choose a GPU. Changes to output, copies and pacing apply to all profiles on that GPU. Switching GPUs in this menu only changes which settings you edit. Restart running games to apply changes.
 
-If KWin drops frames with VSync off on AMD RADV, try **Frame output → Use MAILBOX instead of IMMEDIATE**. Restart the game and check **Live readings**. With the workaround active, a game requesting IMMEDIATE shows MAILBOX for real and generated output. It applies to Vulkan presentation on Wayland and disables tearing even during direct scanout. Turning VSync on in the game still selects FIFO.
-
 To reuse your timing settings, select the destination GPU first. Under **Manual pacing**, open **Copy from another GPU**, choose the source GPU and click **Copy**. This copies all pacing controls once. Both GPUs keep their own frame output, copy queues and profile assignments. You can use either an installed GPU or a previously configured GPU as the source.
 
 If you replace a GPU, its settings remain saved. Select the old GPU in **Global settings** to manage it when the launcher no longer detects it. **Migrate to…** moves its settings and assigned profiles to another GPU. Review the affected profiles and confirm before replacing existing settings. **Forget GPU…** removes the old GPU’s settings and returns those profiles to **Auto (game GPU)**. Use **Retry** if a GPU is missing temporarily.

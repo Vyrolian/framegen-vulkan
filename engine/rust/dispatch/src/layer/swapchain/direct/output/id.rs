@@ -177,10 +177,6 @@ impl Metadata {
         self.id.is_some()
     }
 
-    pub(in crate::layer::swapchain::direct) fn prefer_mailbox(&mut self) {
-        self.mode = self.mode.map(super::super::mailbox::translate);
-    }
-
     pub(in crate::layer::swapchain::direct) fn mode(self) -> Option<Mode> {
         self.mode
     }
@@ -250,36 +246,6 @@ impl Metadata {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mailbox_mapping_only_changes_the_driver_mode_on_the_first_output() {
-        for mode in [
-            None,
-            Some(Mode::IMMEDIATE),
-            Some(Mode::FIFO),
-            Some(Mode::MAILBOX),
-            Some(Mode::FIFO_RELAXED),
-        ] {
-            let game = Metadata {
-                mode,
-                ..Default::default()
-            };
-            let mut first = game.output(0);
-            let mut next = game.output(1);
-            first.prefer_mailbox();
-            next.prefer_mailbox();
-            assert_eq!(game.mode(), mode);
-            assert_eq!(
-                first.mode(),
-                if mode == Some(Mode::IMMEDIATE) {
-                    Some(Mode::MAILBOX)
-                } else {
-                    mode
-                }
-            );
-            assert_eq!(next.mode(), None);
-        }
-    }
 
     #[test]
     fn latency_and_modes_accept_either_order_once() {

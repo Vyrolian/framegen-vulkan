@@ -49,7 +49,15 @@ impl Override {
     ) -> Option<Mode> {
         // Mesa tests the surface, even when the game declared a smaller set
         // of modes for dynamic switching. Leave an inconclusive query alone.
-        let supported = supported(self.modes, physical, app.surface, self.requested)?;
+        let mut modes = [Mode::default(); 16];
+        let mut count = modes.len() as u32;
+        // SAFETY: the physical device and surface are live during creation.
+        // count is the capacity of the initialized output array.
+        let status = unsafe { (self.modes)(physical, app.surface, &mut count, modes.as_mut_ptr()) };
+        if status != vk::Result::SUCCESS || count == 0 {
+            return None;
+        }
+        let supported = modes.get(..count as usize)?.contains(&self.requested);
         // Mesa suppresses later mode switches for any recognized override.
         // An unsupported one therefore pins the initial application mode.
         Some(if supported {
@@ -58,23 +66,6 @@ impl Override {
             app.present_mode
         })
     }
-}
-
-pub(super) fn supported(
-    query: vk::PFN_vkGetPhysicalDeviceSurfacePresentModesKHR,
-    physical: vk::PhysicalDevice,
-    surface: vk::SurfaceKHR,
-    requested: Mode,
-) -> Option<bool> {
-    let mut modes = [Mode::default(); 16];
-    let mut count = modes.len() as u32;
-    // SAFETY: the physical device and surface are live during creation.
-    // count is the capacity of the initialized output array.
-    let status = unsafe { query(physical, surface, &mut count, modes.as_mut_ptr()) };
-    if status != vk::Result::SUCCESS || count == 0 {
-        return None;
-    }
-    Some(modes.get(..count as usize)?.contains(&requested))
 }
 
 #[cfg(test)]

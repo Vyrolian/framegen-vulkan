@@ -76,7 +76,6 @@ pub(super) fn image_flags(app: &vk::SwapchainCreateInfoKHR<'_>) -> vk::ImageCrea
 pub(super) struct Queries {
     present: vk::PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
     mesa: Option<mesa::Override>,
-    surface_modes: Option<vk::PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>,
     /// Mesa can use Wayland explicit sync if the compositor offers it.
     pub(super) mesa_syncobj: bool,
     properties: Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
@@ -102,13 +101,6 @@ impl Queries {
             let mut queries = Self {
                 physical,
                 mesa: None,
-                surface_modes: mem::transmute::<
-                    vk::PFN_vkVoidFunction,
-                    Option<vk::PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>,
-                >((instance.get_proc)(
-                    instance.handle,
-                    c"vkGetPhysicalDeviceSurfacePresentModesKHR".as_ptr(),
-                )),
                 mesa_syncobj: false,
                 present: mem::transmute::<
                     unsafe extern "system" fn(),
@@ -159,68 +151,19 @@ impl Queries {
                 queries.mesa = mesa::Override::new(
                     &value,
                     || queries.driver().map(|(_, id, _)| id),
-                    || queries.surface_modes,
+                    || {
+                        mem::transmute::<
+                            vk::PFN_vkVoidFunction,
+                            Option<vk::PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>,
+                        >((instance.get_proc)(
+                            instance.handle,
+                            c"vkGetPhysicalDeviceSurfacePresentModesKHR".as_ptr(),
+                        ))
+                    },
                 );
             }
             Ok(queries)
         }
-    }
-
-    /// A declared MAILBOX is already compatible with this group. Otherwise
-    /// check both the driver's mode list and the limits of the replacement.
-    pub(super) fn allows_mailbox(
-        &self,
-        app: &vk::SwapchainCreateInfoKHR<'_>,
-        declared: &[vk::PresentModeKHR],
-    ) -> bool {
-        use vk::PresentModeKHR as Mode;
-        if self.mesa.is_some() || !self.radv() {
-            return false;
-        }
-        if declared.contains(&Mode::MAILBOX) {
-            return true;
-        }
-        let Some(modes) = self.surface_modes else {
-            return false;
-        };
-        if !mesa::supported(modes, self.physical, app.surface, Mode::MAILBOX).unwrap_or(false) {
-            return false;
-        }
-        let usage = app.image_usage | Usage::TRANSFER_DST;
-        if declared.is_empty() {
-            // With no dynamic modes the ordinary surface limits cover MAILBOX.
-            let mut caps = vk::SurfaceCapabilitiesKHR::default();
-            // SAFETY: the application owns the live surface during creation.
-            return unsafe { (self.surface)(self.physical, app.surface, &mut caps) }
-                == Status::SUCCESS
-                && app.min_image_count >= caps.min_image_count
-                && first_fits(&caps, app.min_image_count, usage);
-        }
-        let Some(query) = self.capabilities else {
-            return false;
-        };
-        let mut mode = vk::SurfacePresentModeEXT::default().present_mode(Mode::MAILBOX);
-        let info = vk::PhysicalDeviceSurfaceInfo2KHR::default()
-            .surface(app.surface)
-            .push_next(&mut mode);
-        let mut compatible = [Mode::default(); 16];
-        let mut list =
-            vk::SurfacePresentModeCompatibilityEXT::default().present_modes(&mut compatible);
-        let mut caps = vk::SurfaceCapabilities2KHR::default().push_next(&mut list);
-        // SAFETY: dynamic switching requires surface maintenance. Both chains
-        // and the fixed-size mode array are live throughout the query.
-        let result = unsafe { query(self.physical, &info, &mut caps) };
-        let caps = caps.surface_capabilities;
-        let count = list.present_mode_count as usize;
-        result == Status::SUCCESS
-            && app.min_image_count >= caps.min_image_count
-            && first_fits(&caps, app.min_image_count, usage)
-            && compatible.get(..count).is_some_and(|group| {
-                group.contains(&Mode::MAILBOX)
-                    && declared
-                        .iter()
-                        .all(|m| *m == Mode::IMMEDIATE || group.contains(m))
-            })
     }
 
     pub(super) fn output_mode_override(
@@ -922,7 +865,6 @@ mod tests {
             physical: vk::PhysicalDevice::null(),
             present,
             mesa: None,
-            surface_modes: None,
             mesa_syncobj: false,
             properties: None,
             images: None,
@@ -931,53 +873,6 @@ mod tests {
             surface,
             format,
         }
-    }
-
-    #[test]
-    fn mailbox_preference_needs_support_and_respects_the_driver_override() {
-        use vk::PresentModeKHR as Mode;
-        unsafe extern "system" fn radv(
-            _: vk::PhysicalDevice,
-            out: *mut vk::PhysicalDeviceProperties2<'_>,
-        ) {
-            // SAFETY: driver() provides the chain and the output structure.
-            unsafe {
-                (*out).properties.vendor_id = 0x1002;
-                (*(*out)
-                    .p_next
-                    .cast::<vk::PhysicalDeviceDriverProperties<'_>>())
-                .driver_id = vk::DriverId::MESA_RADV;
-            }
-        }
-        unsafe extern "system" fn modes(
-            _: vk::PhysicalDevice,
-            _: vk::SurfaceKHR,
-            count: *mut u32,
-            out: *mut Mode,
-        ) -> Status {
-            // SAFETY: supported() has space for at least one mode.
-            unsafe {
-                *out = Mode::MAILBOX;
-                *count = 1;
-            }
-            Status::SUCCESS
-        }
-        let mut support = queries();
-        let app = vk::SwapchainCreateInfoKHR::default()
-            .present_mode(Mode::IMMEDIATE)
-            .min_image_count(3);
-        let all = [Mode::FIFO, Mode::IMMEDIATE, Mode::MAILBOX];
-        assert!(!support.allows_mailbox(&app, &all));
-        support.properties = Some(radv);
-        assert!(!support.allows_mailbox(&app, &[]));
-        support.surface_modes = Some(modes);
-        assert!(support.allows_mailbox(&app, &[]));
-        assert!(support.allows_mailbox(&app, &all));
-        // The pair needs a compatibility query, unavailable on this mock.
-        assert!(!support.allows_mailbox(&app, &all[..2]));
-        support.mesa =
-            mesa::Override::new("fifo", || Some(vk::DriverId::MESA_RADV), || Some(modes));
-        assert!(!support.allows_mailbox(&app, &all));
     }
 
     #[test]

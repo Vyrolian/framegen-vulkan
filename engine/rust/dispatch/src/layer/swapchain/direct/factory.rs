@@ -458,7 +458,7 @@ impl Factory {
         &self,
         state: &State,
         app: &vk::SwapchainCreateInfoKHR<'_>,
-    ) -> Result<super::mailbox::Modes> {
+    ) -> Result<Vec<vk::PresentModeKHR>> {
         let flags = if self.independent {
             PRESENT_ID2 | PRESENT_WAIT2 | PRESENT_TIMING | MUTABLE
         } else {
@@ -518,18 +518,7 @@ impl Factory {
             Status::ERROR_FORMAT_NOT_SUPPORTED => UNSUPPORTED,
             other => other,
         })?;
-        let prefer_mailbox = self
-            .backend
-            .as_ref()
-            .is_some_and(generation::Setup::prefer_mailbox)
-            && (app.present_mode == vk::PresentModeKHR::IMMEDIATE
-                || modes.contains(&vk::PresentModeKHR::IMMEDIATE))
-            && state.origins.wayland(app.surface)
-            && self.support.allows_mailbox(app, &modes);
-        Ok(super::mailbox::Modes {
-            declared: modes,
-            prefer_mailbox,
-        })
+        Ok(modes)
     }
 
     /// The source copies use graphics commands on the presenting queue. Ask
@@ -698,7 +687,7 @@ impl Factory {
         state: &State,
         handle: vk::SwapchainKHR,
         app: &vk::SwapchainCreateInfoKHR<'_>,
-        modes: &super::mailbox::Modes,
+        modes: Vec<vk::PresentModeKHR>,
         stage: Option<u32>,
         ahead: Option<Ahead>,
     ) -> Result<()> {
@@ -866,8 +855,7 @@ impl Factory {
             outstanding: None,
             drain_fence: None,
             interrupt: self.interrupt.lock().unwrap().take(),
-            modes: modes.declared.clone(),
-            prefer_mailbox: modes.prefer_mailbox && self.transport().is_none(),
+            modes,
             timing: app.flags.as_raw() & PRESENT_TIMING != 0,
             id2: app.flags.as_raw() & PRESENT_ID2 != 0,
             extent: app.image_extent,
@@ -876,9 +864,6 @@ impl Factory {
             completed: 0,
             failure: None,
         };
-        if direct.prefer_mailbox {
-            log!("framegen-vulkan: using MAILBOX for IMMEDIATE requests on RADV Wayland");
-        }
         let route = match schedule {
             Some(schedule) => {
                 Route::Scheduled(schedule.attach(direct, state, handle, app.present_mode, forced))

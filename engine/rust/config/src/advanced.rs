@@ -13,7 +13,6 @@ pub fn keys() -> impl Iterator<Item = &'static str> {
         "buffer_copy",
         "isolate_output",
         "isolated_overlap",
-        "prefer_mailbox",
         "anti_lag_target",
         "compatibility",
         "cadence_history",

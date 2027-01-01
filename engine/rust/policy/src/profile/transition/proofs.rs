@@ -44,7 +44,6 @@ fn any_profile(provisioned: bool, resources: Resources) -> Profile<'static> {
             buffer_copy: None,
             isolate_output: true,
             isolated_overlap: true,
-            prefer_mailbox: false,
             anti_lag_target: true,
             tuning: crate::tuning::Tuning::DEFAULT,
             copy_queue: match kani::any::<u8>() % 5 {

@@ -622,7 +622,6 @@ impl Screen {
                     drain_fence: None,
                     interrupt: None,
                     modes: Vec::new(),
-                    prefer_mailbox: false,
                     id2: false,
                     timing: false,
                     copies: 0,

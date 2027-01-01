@@ -248,20 +248,6 @@ impl App {
             let result = self.config.set_buffer_copy(gpu, mode);
             self.report(result);
         }
-        if gpu.contains("RADV") {
-            let mut mailbox = options.prefer_mailbox;
-            if ui.add_enabled(route != Some(Output::Dmabuf),
-                egui::Checkbox::new(&mut mailbox, "Use MAILBOX instead of IMMEDIATE"))
-                .on_hover_text("On Wayland, try this if KWin drops frames with VSync off. VSync still uses FIFO. A Mesa present mode override takes priority.")
-                .changed() {
-                let result = self.config.set_prefer_mailbox(gpu, mailbox);
-                self.report(result);
-            }
-            hint(
-                ui,
-                "Disables tearing on Wayland, including during direct scanout.",
-            );
-        }
         let unavailable = isolation_unavailable(gpu, route, queue);
         let mut isolate = options.isolate_output;
         let auto = if unavailable.is_some() {

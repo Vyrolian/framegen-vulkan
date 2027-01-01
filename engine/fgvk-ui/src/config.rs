@@ -202,7 +202,6 @@ pub struct Advanced {
     pub buffer_copy: Option<bool>,
     pub isolate_output: Option<bool>,
     pub isolated_overlap: bool,
-    pub prefer_mailbox: bool,
     pub anti_lag_target: bool,
     pub tuning: crate::tuning::Tuning,
 }
@@ -637,10 +636,6 @@ impl Config {
         self.set_switch(gpu, "isolated_overlap", Some(enabled))
     }
 
-    pub fn set_prefer_mailbox(&mut self, gpu: &str, enabled: bool) -> Result<(), String> {
-        self.set_switch(gpu, "prefer_mailbox", Some(enabled))
-    }
-
     pub fn set_anti_lag_target(&mut self, gpu: &str, enabled: bool) -> Result<(), String> {
         self.set_switch(gpu, "anti_lag_target", Some(enabled))
     }
@@ -907,10 +902,6 @@ fn read_advanced(table: &dyn TableLike) -> Advanced {
             .and_then(Item::as_bool)
             .unwrap_or(false),
         isolate_output: table.get("isolate_output").and_then(Item::as_bool),
-        prefer_mailbox: table
-            .get("prefer_mailbox")
-            .and_then(Item::as_bool)
-            .unwrap_or(false),
         isolated_overlap: table
             .get("isolated_overlap")
             .and_then(Item::as_bool)
@@ -1740,7 +1731,6 @@ name='Auto'
         config.set_compatibility(b, true).unwrap();
         config.set_isolate_output(b, Some(false)).unwrap();
         config.set_isolated_overlap(b, false).unwrap();
-        config.set_prefer_mailbox(b, true).unwrap();
         config.set_anti_lag_target(b, false).unwrap();
         config
             .set_tuning(b, crate::tuning::Tuning::DEFAULT)
@@ -1761,7 +1751,6 @@ name='Auto'
         assert_eq!(first.isolate_output, None);
         assert_eq!(second.isolate_output, Some(false));
         assert!(first.anti_lag_target && first.isolated_overlap);
-        assert!(!first.prefer_mailbox && second.prefer_mailbox);
         assert!(!second.anti_lag_target && !second.isolated_overlap);
         assert_eq!(second.copy_queue, CopyQueue::Transfer);
         assert_eq!(second.tuning, crate::tuning::Tuning::DEFAULT);
