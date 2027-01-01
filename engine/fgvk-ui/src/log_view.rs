@@ -15,12 +15,13 @@ const SECOND: f64 = 1e9;
 const PART: u64 = 250_000_000;
 
 /// The charts, with the names of the main and the second line.
-const CHARTS: [(&str, Option<Timing>); 10] = [
+const CHARTS: [(&str, Option<Timing>); 11] = [
     ("FPS", None),
     ("Latency", Some(Timing::Simulation)),
     ("Displayed gap", Some(Timing::ShownGap)),
-    ("Real gap vs plan", Some(Timing::RealError)),
-    ("Generated vs plan", Some(Timing::GeneratedError)),
+    ("Real vs plan", Some(Timing::RealTime)),
+    ("Generated vs plan", Some(Timing::GeneratedTime)),
+    ("Real gap vs plan", Some(Timing::RealGapError)),
     ("Real gap change · driver", Some(Timing::SubmitGap)),
     ("Generated spacing · driver", Some(Timing::SubmitSpacing)),
     ("Real gap change · screen", Some(Timing::GapChange)),

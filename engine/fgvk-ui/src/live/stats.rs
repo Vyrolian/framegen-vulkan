@@ -66,8 +66,9 @@ pub(crate) struct AntiLag {
 
 #[derive(Default)]
 pub(crate) struct Pacing {
-    pub real_error: Percentiles,
-    pub generated_error: Percentiles,
+    pub real_time: Percentiles,
+    pub generated_time: Percentiles,
+    pub real_gap: Percentiles,
     pub submitted: Percentiles,
     pub displayed: Percentiles,
 }
@@ -153,8 +154,9 @@ pub(super) fn parse(line: &str) -> Option<(usize, Period)> {
 
 pub(super) fn pacing(line: &str) -> Option<(usize, u64, Pacing)> {
     let mut fields = line
-        .strip_prefix("fgvk-live-pacing version=1 ")?
+        .strip_prefix("fgvk-live-pacing ")?
         .split_ascii_whitespace();
+    let version = fields.next()?;
     let context = fields.next()?.strip_prefix("context=")?.parse().ok()?;
     let index = match fields.next()? {
         "session" => 0,
@@ -162,11 +164,27 @@ pub(super) fn pacing(line: &str) -> Option<(usize, u64, Pacing)> {
         _ => return None,
     };
     let mut read = |key: &str| triple(fields.next()?.strip_prefix(key)?);
+    let submitted = read("submitted=")?;
+    let displayed = read("displayed=")?;
+    // Version 1 recorded only the real interval error, never the individual call error.
+    let (real_time, generated_time, real_gap) = match version {
+        "version=1" => {
+            let gap = read("real_error=")?;
+            (None, read("generated_error=")?, gap)
+        }
+        "version=2" => (
+            read("real_time=")?,
+            read("generated_time=")?,
+            read("real_gap=")?,
+        ),
+        _ => return None,
+    };
     let timing = Pacing {
-        submitted: read("submitted=")?,
-        displayed: read("displayed=")?,
-        real_error: read("real_error=")?,
-        generated_error: read("generated_error=")?,
+        submitted,
+        displayed,
+        real_time,
+        generated_time,
+        real_gap,
     };
     fields.next().is_none().then_some((index, context, timing))
 }
@@ -407,17 +425,25 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
     const SUBMISSION: &str = "Sent to driver";
     const DISPLAY: &str = "Shown on screen";
     series(
-        "Real gap vs plan",
-        periods.map(|p| p.pacing.as_ref().and_then(|v| v.real_error)),
+        "Real vs plan",
+        periods.map(|p| p.pacing.as_ref().and_then(|v| v.real_time)),
         micros,
-        "Difference between the planned and actual time between two real submissions. Equal delays on both calls cancel out.",
+        "How early or late FGVK called present for each real frame relative to its planned time.",
+        Submit,
+        Distribution(ACCURACY),
+    );
+    series(
+        "Generated vs plan",
+        periods.map(|p| p.pacing.as_ref().and_then(|v| v.generated_time)),
+        micros,
+        "How early or late FGVK called present for each generated frame relative to its planned time.",
         Submit, Distribution(ACCURACY),
     );
     series(
-        "Generated time vs plan",
-        periods.map(|p| p.pacing.as_ref().and_then(|v| v.generated_error)),
+        "Real gap vs plan",
+        periods.map(|p| p.pacing.as_ref().and_then(|v| v.real_gap)),
         micros,
-        "How early or late FGVK called present for each generated frame relative to its planned time.",
+        "Difference between the planned and actual interval between two real submissions. A constant delay on both calls cancels out.",
         Submit, Distribution(ACCURACY),
     );
     series(

@@ -641,13 +641,40 @@ fn pooled_timings_require_matching_context_and_legacy_mixed_groups_are_unknown()
     };
     for (section, label, expected) in [
         ("Schedule accuracy", "Real gap vs plan", "7 µs"),
-        ("Schedule accuracy", "Generated time vs plan", "8 µs"),
+        ("Schedule accuracy", "Real vs plan", "—"),
+        ("Schedule accuracy", "Generated vs plan", "8 µs"),
         ("Sent to driver", "Generated vs even spacing", "5 µs"),
         ("Shown on screen", "Generated vs even spacing", "6 µs"),
     ] {
         let row = metric(rows, section, label);
         assert_eq!((&*row.session, &*row.recent), (expected, "—"));
     }
+}
+
+#[test]
+fn the_two_present_errors_are_comparable_and_the_interval_stays_separate() {
+    let extra="fgvk-live-pacing version=2 context=17 session submitted=- displayed=- real_time=60,65,66 generated_time=60,70,72 real_gap=0,3,7";
+    let rows = panel(&format!("{STATS}\n{extra}"), RECENT);
+    let Row::Table(rows) = rows.last().unwrap() else {
+        panic!()
+    };
+    let schedule: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.distribution
+                .as_ref()
+                .is_some_and(|d| d.section == "Schedule accuracy")
+        })
+        .map(|row| (row.label.as_str(), row.session.as_str()))
+        .collect();
+    assert_eq!(
+        schedule,
+        [
+            ("Real vs plan", "60 µs"),
+            ("Generated vs plan", "60 µs"),
+            ("Real gap vs plan", "0 µs")
+        ]
+    );
 }
 
 #[test]
@@ -685,7 +712,7 @@ fn display_outages_leave_the_same_rows_in_the_same_order() {
     assert!(rows
         .iter()
         .all(|r| !r.label.contains("samples") && !r.label.contains("Display timing")));
-    assert_eq!(rows.iter().filter(|r| r.distribution.is_some()).count(), 7);
+    assert_eq!(rows.iter().filter(|r| r.distribution.is_some()).count(), 8);
     assert!(!rows
         .iter()
         .any(|r| r.label.ends_with("p95") || r.label.ends_with("p99")));

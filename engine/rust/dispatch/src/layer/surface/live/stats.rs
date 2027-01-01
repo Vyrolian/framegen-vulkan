@@ -16,9 +16,10 @@ const SUBMIT_GAP: usize = 8;
 const SUBMIT_DELAY: usize = 9;
 const ANTI_LAG_SUBMIT: usize = 10;
 const ANTI_LAG_SCREEN: usize = 11;
-const REAL_ERROR: usize = 12;
-const GENERATED_ERROR: usize = 13;
-const SERIES: [&str; 14] = [
+const REAL_TIME: usize = 12;
+const GENERATED_TIME: usize = 13;
+const REAL_GAP_ERROR: usize = 14;
+const SERIES: [&str; 15] = [
     "midpoint",
     "gap",
     "simulation",
@@ -31,8 +32,9 @@ const SERIES: [&str; 14] = [
     "delay",
     "submit",
     "screen",
-    "real_error",
-    "generated_error",
+    "real_time",
+    "generated_time",
+    "real_gap",
 ];
 
 /// One microsecond resolution through 1024 µs. Double the bucket width every
@@ -208,15 +210,15 @@ impl Period {
             "fgvk-live-antilag version=2 context={context} {period} submit_count={} screen_count={}",
             self.timings[ANTI_LAG_SUBMIT].count, self.timings[ANTI_LAG_SCREEN].count
         );
-        self.series(out, ANTI_LAG_SUBMIT..REAL_ERROR);
-        let _ = write!(out, "fgvk-live-pacing version=1 context={context} {period}");
+        self.series(out, ANTI_LAG_SUBMIT..REAL_TIME);
+        let _ = write!(out, "fgvk-live-pacing version=2 context={context} {period}");
         for (key, a, b) in [
             ("submitted", SUBMIT_MID, SUBMIT_MULTI),
             ("displayed", MID, MULTI),
         ] {
             Self::triple(out, key, self.timings[a].combined(&self.timings[b]));
         }
-        self.series(out, REAL_ERROR..SERIES.len());
+        self.series(out, REAL_TIME..SERIES.len());
     }
 
     fn series(&self, out: &mut String, range: std::ops::Range<usize>) {
@@ -385,19 +387,20 @@ impl Stats {
             self.real_slot = None;
         }
         self.last_output = ordinal;
-        if tag.generated != 0 {
-            if scheduled != 0 {
-                self.add(
-                    now,
-                    Sample::Timing(GENERATED_ERROR, started.abs_diff(scheduled)),
-                );
-            }
-        } else {
+        if scheduled != 0 {
+            let kind = if tag.generated == 0 {
+                REAL_TIME
+            } else {
+                GENERATED_TIME
+            };
+            self.add(now, Sample::Timing(kind, started.abs_diff(scheduled)));
+        }
+        if tag.generated == 0 {
             if let Some((last, slot)) = self.submitted.real.zip(self.real_slot) {
                 if started > last && scheduled > slot {
                     self.add(
                         now,
-                        Sample::Timing(REAL_ERROR, (started - last).abs_diff(scheduled - slot)),
+                        Sample::Timing(REAL_GAP_ERROR, (started - last).abs_diff(scheduled - slot)),
                     );
                 }
             }
@@ -655,31 +658,32 @@ mod tests {
     #[test]
     fn a_changing_plan_is_distinct_from_missed_slots_and_spacing() {
         let mut s = Stats::default();
-        // Real gaps of 12 and 15 ms are both exactly as planned. One
+        // Every real call is 60 µs late but both gaps match the plan. One
         // generated image is early, the next pair is late.
         for (i, g, sent, planned) in [
-            (1, 0, 1000, 1000),
+            (1, 0, 1000, 940),
             (2, 1, 6990, 7000),
-            (3, 0, 13000, 13000),
+            (3, 0, 13000, 12940),
             (4, 1, 18020, 18000),
             (5, 2, 23030, 23000),
-            (6, 0, 28000, 28000),
+            (6, 0, 28000, 27940),
         ] {
             s.output(sent * 1000, tag(i, g), sent * 1000, planned * 1000, [0, 0]);
             emit(&mut s, i, g, Some(sent * 1000));
         }
         let mut out = String::new();
         s.write(&mut out, 30 * MS, 11);
-        assert!(out.contains("fgvk-live-pacing version=1 context=11 recent submitted=20,29,30 displayed=20,29,30 real_error=0,0,0 generated_error=20,29,30"));
+        assert!(out.contains("fgvk-live-pacing version=2 context=11 recent submitted=20,29,30 displayed=20,29,30 real_time=60,60,60 generated_time=20,29,30 real_gap=0,0,0"));
         assert_eq!(s.session.timings[SUBMIT_GAP].percentiles(), Some([3000; 3]));
         // A missing event or an unscheduled real breaks the comparison.
         s.output(40 * MS, tag(8, 0), 40 * MS, 39 * MS, [0, 0]);
         s.output(50 * MS, tag(9, 0), 50 * MS, 0, [0, 0]);
         s.output(60 * MS, tag(10, 0), 60 * MS, 60 * MS, [0, 0]);
-        assert_eq!(s.session.timings[REAL_ERROR].count, 2);
+        assert_eq!(s.session.timings[REAL_GAP_ERROR].count, 2);
+        assert_eq!(s.session.timings[REAL_TIME].count, 5);
         s.output(70 * MS, tag(11, 0), 70 * MS, 69 * MS, [0, 0]);
         assert_eq!(
-            s.session.timings[REAL_ERROR].percentiles(),
+            s.session.timings[REAL_GAP_ERROR].percentiles(),
             Some([0, 900, 980])
         );
     }

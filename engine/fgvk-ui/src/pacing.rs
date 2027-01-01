@@ -20,8 +20,9 @@ const MODES: [&str; 4] = ["immediate", "mailbox", "fifo", "fifo_relaxed"];
 /// What a timing sample measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Timing {
-    RealError,
-    GeneratedError,
+    RealTime,
+    GeneratedTime,
+    RealGapError,
     DisplaySpacing,
     SubmitSpacing,
     SubmitGap,
@@ -297,19 +298,23 @@ impl Raw {
                 {
                     last_slot = None;
                 }
-                if output.modes.generated {
-                    if ordinal != 0 && output.scheduled != 0 {
-                        log.add(
-                            Timing::GeneratedError,
-                            output.started,
-                            output.started.abs_diff(output.scheduled),
-                        );
-                    }
-                } else {
+                if ordinal != 0 && output.scheduled != 0 {
+                    let kind = if output.modes.generated {
+                        Timing::GeneratedTime
+                    } else {
+                        Timing::RealTime
+                    };
+                    log.add(
+                        kind,
+                        output.started,
+                        output.started.abs_diff(output.scheduled),
+                    );
+                }
+                if !output.modes.generated {
                     if let Some((last, slot)) = submitted.real.zip(last_slot) {
                         if output.started > last && output.scheduled > slot {
                             log.add(
-                                Timing::RealError,
+                                Timing::RealGapError,
                                 output.started,
                                 (output.started - last).abs_diff(output.scheduled - slot),
                             );
@@ -645,8 +650,9 @@ impl Log {
         let spread = |kind| Some(self.spread(kind, period)?.map(|ns| (ns + 500) / 1000));
         Period {
             pacing: Some(live::Pacing {
-                real_error: spread(Timing::RealError),
-                generated_error: spread(Timing::GeneratedError),
+                real_time: spread(Timing::RealTime),
+                generated_time: spread(Timing::GeneratedTime),
+                real_gap: spread(Timing::RealGapError),
                 submitted: spread(Timing::SubmitSpacing),
                 displayed: spread(Timing::DisplaySpacing),
             }),
@@ -956,8 +962,9 @@ pub(crate) mod tests {
                 .map(|&(_, v)| v)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(values(Timing::RealError), [0, 0, MS]);
-        assert_eq!(values(Timing::GeneratedError), [0, MS, MS]);
+        assert_eq!(values(Timing::RealTime), [0, 0, 0, MS, 2 * MS, MS]);
+        assert_eq!(values(Timing::RealGapError), [0, 0, MS]);
+        assert_eq!(values(Timing::GeneratedTime), [0, MS, MS]);
         assert_eq!(values(Timing::SubmitSpacing), [MS, 0, 0]);
         assert_eq!(values(Timing::SubmitGap)[0], 3 * MS);
         assert!(values(Timing::DisplaySpacing).is_empty());

@@ -125,25 +125,21 @@ impl App {
     }
 }
 
-/// The table of the live readings and of the log analyzer.
-pub(crate) fn readings_table(
-    ui: &mut Ui,
-    readings: &[Reading],
-    columns: [&str; 2],
-    footnote: &str,
-) {
-    let palette = theme::current(ui.ctx());
-    ui.scope(|ui| {
-        // horizontal() normally reserves the full height of a button. These
-        // read-only rows only need one line, including at a larger text scale.
-        let height = ui
-            .text_style_height(&TextStyle::Body)
-            .max(ui.text_style_height(&TextStyle::Monospace));
-        ui.spacing_mut().interact_size.y = height;
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 1.0);
-        // As wide as the content, so that the numbers stay beside their labels
-        // in a wide window. The columns do not depend on the current numbers,
-        // or the table would move with them.
+/// A cell owns its rectangle, including the space around its label. Borders
+/// coincide where cells meet, including merged headers and two-row names.
+struct ReadingsGrid {
+    palette: theme::Palette,
+    width: f32,
+    height: f32,
+    name: f32,
+    period: f32,
+    stacked_name: f32,
+    wide: bool,
+    narrow: bool,
+}
+
+impl ReadingsGrid {
+    fn new(ui: &Ui, readings: &[Reading], columns: [&str; 2]) -> Self {
         let measure = |text: &str, style: TextStyle| {
             WidgetText::from(text)
                 .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, style)
@@ -151,176 +147,270 @@ pub(crate) fn readings_table(
                 .x
                 .ceil()
         };
-        fn caption(r: &Reading) -> &str {
-            r.label.strip_suffix(" — median").unwrap_or(&r.label)
-        }
-        let available = ui.available_width();
-        let label_width = readings
+        // Size from captions and representative values, never the latest sample.
+        let name = readings
             .iter()
             .map(|r| measure(caption(r), TextStyle::Body))
-            .fold(0.0, f32::max)
-            + 2.0;
+            .fold(measure("Schedule accuracy", TextStyle::Body), f32::max)
+            + 22.;
         let period = columns
-            .map(|c| measure(c, TextStyle::Body))
+            .map(|s| measure(s, TextStyle::Body))
             .into_iter()
             .fold(0., f32::max)
-            + 2.;
-        let full = measure("123.456 ms", TextStyle::Monospace) + 1.;
-        let section_width = measure("Schedule accuracy", TextStyle::Body) + 2.;
-        let column = full.min(((available - 12.0) * 0.32).max(0.));
-        let name = label_width.min((available - 2.0 * column - 12.).max(0.));
-
-        // Use the same three percentiles at every width. Stack the two
-        // periods on small windows, then move the label above them if needed.
-        let wide = available >= label_width + 6. * (full + 6.);
-        let number = full.min(((available - period - 18.) / 3.).max(0.));
-        let block = 3. * number + 12.;
-        let stacked = available < label_width + period + block + 12.;
-        let left = if stacked {
-            (available - block - 6.).max(0.)
+            + 12.;
+        let number = measure("123.456 ms", TextStyle::Monospace) + 10.;
+        let available = (ui.available_width() - 2.).max(1.);
+        let has_percentiles = readings.iter().any(|r| r.distribution.is_some());
+        let wide = has_percentiles && available >= name + 6. * number;
+        let width = available.min(
+            name + if has_percentiles {
+                7. * number
+            } else {
+                2. * number
+            },
+        );
+        let name = if wide {
+            name
         } else {
-            label_width + period + 6.
+            name.min((width - 2. * number).max(width * 0.42))
         };
-        let cell = |ui: &mut Ui, width: f32, text: RichText, right: bool| {
-            let layout = if right {
-                Layout::right_to_left(Align::Center)
-            } else {
-                Layout::left_to_right(Align::Center)
-            };
-            ui.allocate_ui_with_layout(egui::vec2(width, height), layout, |ui| {
-                ui.set_min_width(width);
-                ui.add(Label::new(text).truncate());
-            });
+        let stacked_name =
+            (width - period - 3. * (measure("12.345 ms", TextStyle::Monospace) + 10.)).min(name);
+        let narrow = !wide && stacked_name < measure("Schedule accuracy", TextStyle::Small) + 16.;
+        Self {
+            palette: theme::current(ui.ctx()),
+            width,
+            name,
+            period,
+            stacked_name,
+            wide,
+            narrow,
+            height: ui
+                .text_style_height(&TextStyle::Body)
+                .max(ui.text_style_height(&TextStyle::Monospace))
+                .ceil()
+                + 4.,
+        }
+    }
+
+    fn row(&self, ui: &mut Ui, lines: f32) -> egui::Response {
+        ui.allocate_response(
+            egui::vec2(self.width, lines * self.height),
+            egui::Sense::hover(),
+        )
+    }
+
+    fn cell(&self, ui: &mut Ui, rect: egui::Rect, text: RichText, fill: egui::Color32, left: bool) {
+        let border = egui::Stroke::new(1., self.palette.surface1);
+        ui.painter()
+            .rect(rect, 0, fill, border, egui::StrokeKind::Middle);
+        let pad = if left { 8. } else { 3. };
+        let inner = rect.shrink2(egui::vec2(f32::min(pad, rect.width() * 0.25), 0.));
+        let align = if left { Align::LEFT } else { Align::Center };
+        let layout = Layout::left_to_right(Align::Center)
+            .with_main_align(align)
+            .with_main_justify(!left);
+        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(layout));
+        cell.shrink_clip_rect(inner);
+        let label = Label::new(text).halign(align);
+        cell.add(if rect.height() > self.height * 1.5 {
+            label.wrap()
+        } else {
+            label.truncate()
+        });
+    }
+
+    // One period spans the same width as its three percentiles.
+    fn pair(
+        &self,
+        ui: &mut Ui,
+        title: &str,
+        values: [&str; 2],
+        header: bool,
+        fill: egui::Color32,
+    ) -> egui::Response {
+        let row = self.row(ui, 1.);
+        let rect = row.rect;
+        let fill = if !header && ui.rect_contains_pointer(rect) {
+            self.palette.stripe
+        } else {
+            fill
         };
-        let heading = |s: &str| RichText::new(s).color(palette.accent);
-        let pair = |ui: &mut Ui, label: &str, values: [&str; 2], strong: bool, header: bool| {
-            let color = if header {
-                palette.accent
-            } else if strong {
-                palette.text
+        let color = if header {
+            self.palette.accent
+        } else {
+            self.palette.text
+        };
+        self.cell(
+            ui,
+            rect.with_max_x(rect.left() + self.name),
+            RichText::new(title).color(color),
+            fill,
+            true,
+        );
+        let data = rect.with_min_x(rect.left() + self.name);
+        for (i, s) in values.iter().enumerate() {
+            let text = RichText::new(*s).color(color);
+            self.cell(
+                ui,
+                column(data, i, 2),
+                if header { text } else { text.monospace() },
+                fill,
+                false,
+            );
+        }
+        self.divide(ui, data);
+        row
+    }
+
+    fn divide(&self, ui: &Ui, rect: egui::Rect) {
+        ui.painter().vline(
+            rect.center().x,
+            rect.y_range(),
+            egui::Stroke::new(1.5, self.palette.overlay0),
+        );
+    }
+
+    fn percentiles(
+        &self,
+        ui: &mut Ui,
+        title: &str,
+        columns: [&str; 2],
+        values: Option<[[&str; 3]; 2]>,
+        fill: egui::Color32,
+    ) -> egui::Response {
+        let header = values.is_none();
+        let data_lines = if self.wide || header { 1. } else { 2. };
+        let row = self.row(ui, data_lines + if self.narrow { 1. } else { 0. });
+        let rect = row.rect;
+        let fill = if !header && ui.rect_contains_pointer(rect) {
+            self.palette.stripe
+        } else {
+            fill
+        };
+        let color = if header {
+            self.palette.accent
+        } else {
+            self.palette.text
+        };
+        let name = if self.wide {
+            self.name
+        } else {
+            self.stacked_name
+        };
+        let (title_rect, data) = if self.narrow {
+            (
+                rect.with_max_y(rect.top() + self.height),
+                rect.with_min_y(rect.top() + self.height),
+            )
+        } else {
+            (
+                rect.with_max_x(rect.left() + name),
+                rect.with_min_x(rect.left() + name),
+            )
+        };
+        let title = RichText::new(title).color(color);
+        self.cell(
+            ui,
+            title_rect,
+            if header && !self.wide && !self.narrow {
+                title.small()
             } else {
-                palette.subtext0
-            };
-            ui.horizontal(|ui| {
-                cell(ui, name, RichText::new(label).color(color), false);
-                for text in values {
-                    let text = RichText::new(text).color(color);
-                    cell(
-                        ui,
-                        column,
-                        if header { text } else { text.monospace() },
-                        true,
-                    );
+                title
+            },
+            fill,
+            true,
+        );
+        let triples = values.unwrap_or([["Median", "P95", "P99"]; 2]);
+        for (i, values) in triples.into_iter().enumerate() {
+            let cells = if self.wide {
+                column(data, i, 2)
+            } else {
+                if header && i == 1 {
+                    break;
                 }
-            })
-            .response
-        };
-        let triple = |ui: &mut Ui, values: [&str; 3], header: bool| {
-            for text in values {
+                let y = data.top() + self.height * i as f32;
+                let line = data.with_min_y(y).with_max_y(y + self.height);
+                let period = if header { "Period" } else { columns[i] };
+                let split = line.left() + self.period;
+                self.cell(
+                    ui,
+                    line.with_max_x(split),
+                    RichText::new(period).small().color(self.palette.subtext0),
+                    fill,
+                    false,
+                );
+                line.with_min_x(split)
+            };
+            for (j, text) in values.into_iter().enumerate() {
                 let text = if header {
-                    heading(text)
+                    RichText::new(text).small().color(self.palette.text)
                 } else {
-                    RichText::new(text).monospace().color(palette.text)
+                    RichText::new(text).monospace().color(self.palette.text)
                 };
-                cell(ui, number, text, true);
+                self.cell(ui, column(cells, j, 3), text, fill, false);
             }
-        };
+        }
+        if self.wide {
+            self.divide(ui, data);
+        }
+        row
+    }
+}
+
+fn column(rect: egui::Rect, index: usize, count: usize) -> egui::Rect {
+    let edge = |i: usize| rect.left() + rect.width() * i as f32 / count as f32;
+    rect.with_min_x(edge(index)).with_max_x(edge(index + 1))
+}
+
+fn caption(r: &Reading) -> &str {
+    r.label.strip_suffix(" — median").unwrap_or(&r.label)
+}
+
+/// The same grid and hover details serve Live and selections in saved logs.
+pub(crate) fn readings_table(
+    ui: &mut Ui,
+    readings: &[Reading],
+    columns: [&str; 2],
+    footnote: &str,
+) {
+    let grid = ReadingsGrid::new(ui, readings, columns);
+    let palette = grid.palette;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        ui.spacing_mut().interact_size.y = grid.height;
+        grid.pair(ui, "Frame rate", columns, true, palette.surface0);
         let mut section = None;
-        pair(ui, "Frame rate", columns, true, true);
+        let mut even = true;
         for r in readings {
-            let response = if let Some(dist) = &r.distribution {
-                if section != Some(dist.section) {
-                    section = Some(dist.section);
-                    ui.add_space(5.);
-                    let own_line = !wide && left < section_width;
-                    if own_line {
-                        ui.label(heading(dist.section));
-                    }
-                    ui.horizontal(|ui| {
-                        if wide {
-                            cell(ui, label_width, heading(dist.section), false);
-                            for column in columns {
-                                cell(ui, block, heading(column), true);
-                            }
-                        } else {
-                            cell(
-                                ui,
-                                left,
-                                heading(if own_line { "" } else { dist.section }),
-                                false,
-                            );
-                            triple(ui, ["Median", "P95", "P99"], true);
-                        }
-                    });
-                    if wide {
-                        ui.horizontal(|ui| {
-                            cell(ui, label_width, heading(""), false);
-                            for _ in columns {
-                                triple(ui, ["Median", "P95", "P99"], true);
-                            }
-                        });
-                    }
+            let current = r.distribution.as_ref().map(|d| d.section);
+            if current != section || r.group {
+                if let Some(title) = current {
+                    grid.percentiles(ui, title, columns, None, palette.surface0);
+                } else {
+                    let title = match section {
+                        Some("GPU cost") => "Frame counts",
+                        Some(_) => "Latency · median",
+                        None => "Saved log",
+                    };
+                    grid.pair(ui, title, columns, true, palette.surface0);
                 }
-                let values = |i: usize| {
+                section = current;
+                even = true;
+            }
+            let fill = if even { palette.base } else { palette.mantle };
+            even = !even;
+            let response = if let Some(dist) = &r.distribution {
+                let triples = [0, 1].map(|i| {
                     [
                         [r.session.as_str(), r.recent.as_str()][i],
-                        &dist.tails[i][0],
-                        &dist.tails[i][1],
+                        dist.tails[i][0].as_str(),
+                        dist.tails[i][1].as_str(),
                     ]
-                };
-                if wide {
-                    ui.horizontal(|ui| {
-                        cell(ui, label_width, RichText::new(&r.label), false);
-                        for i in 0..2 {
-                            triple(ui, values(i), false);
-                        }
-                    })
-                    .response
-                } else {
-                    ui.scope(|ui| {
-                        if stacked {
-                            ui.label(&r.label);
-                        }
-                        for (i, column) in columns.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                if !stacked {
-                                    cell(
-                                        ui,
-                                        label_width,
-                                        RichText::new(if i == 0 { &r.label } else { "" }),
-                                        false,
-                                    );
-                                }
-                                cell(
-                                    ui,
-                                    if stacked { left } else { period },
-                                    RichText::new(*column).color(palette.subtext0),
-                                    false,
-                                );
-                                triple(ui, values(i), false);
-                            });
-                        }
-                    })
-                    .response
-                }
+                });
+                grid.percentiles(ui, caption(r), columns, Some(triples), fill)
             } else {
-                if let Some(previous) = section.take() {
-                    ui.add_space(5.);
-                    pair(
-                        ui,
-                        if previous == "GPU cost" {
-                            "Frame counts"
-                        } else {
-                            "Latency · median"
-                        },
-                        columns,
-                        true,
-                        true,
-                    );
-                } else if r.group {
-                    ui.add(egui::Separator::default().spacing(4.));
-                }
-                pair(ui, caption(r), [&r.session, &r.recent], r.emphasis, false)
+                grid.pair(ui, caption(r), [&r.session, &r.recent], false, fill)
             };
             response.on_hover_ui(|ui| {
                 ui.label(r.detail);
@@ -331,8 +421,8 @@ pub(crate) fn readings_table(
                 }
             });
         }
-        hint(ui, footnote);
     });
+    hint(ui, footnote);
 }
 
 #[test]
@@ -397,14 +487,16 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
         let recent = position("153.47");
         let second = position("1.05 ms");
         assert!(second.top() >= session.bottom());
-        assert!(second.top() - session.top() < 23.0);
-        assert!((session.right() - position("1.05 ms").right()).abs() <= 1.);
-        assert!((recent.right() - position("0.21 ms").right()).abs() <= 1.);
+        assert!(second.top() - session.top() < 28.0);
+        assert!((session.center().x - position("1.05 ms").center().x).abs() <= 1.);
+        assert!((recent.center().x - position("0.21 ms").center().x).abs() <= 1.);
         assert!(session.right() < recent.left() && recent.right() <= width + 1.);
         // A wide window does not pull the numbers away from their labels.
         let label = position("Real frame gap change");
         assert!(width < 500. || second.left() - label.right() < 60.);
-        assert!(recent.right() - session.right() < 100.);
+        assert!(recent.center().x - session.center().x < 110.);
+        assert!((session.center().x - position("Session").center().x).abs() <= 1.);
+        assert!((recent.center().x - position("Last 5 s").center().x).abs() <= 1.);
     }
 }
 
@@ -421,7 +513,7 @@ fn pacing_columns_keep_real_first_and_show_all_copy_percentiles() {
             ..Default::default()
         },
     ]);
-    for width in [340., 500., 580., 1400.] {
+    for width in [340., 500., 536., 580., 976., 1400.] {
         let ctx = egui::Context::default();
         theme::apply(&ctx, &theme::current(&ctx));
         let input = egui::RawInput {
@@ -452,7 +544,40 @@ fn pacing_columns_keep_real_first_and_show_all_copy_percentiles() {
                 .first()
                 .unwrap_or_else(|| panic!("missing {name} at {width}"))
         };
-        assert!(first("Real gap vs plan").top() < first("Generated time vs plan").top());
+        // Each number has its own bordered cell. The two period headings
+        // span the three corresponding columns at the wider settings sizes.
+        for value in [
+            "0.197 ms", "0.249 ms", "0.351 ms", "0.109 ms", "0.200 ms", "0.333 ms",
+        ] {
+            let text = first(value);
+            let area = result
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.stroke.width > 0. && r.rect.contains(text.center()) =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no cell for {value} at {width}"));
+            assert!(
+                area.contains_rect(text),
+                "{value} at {width} {text:?} {area:?}"
+            );
+            assert!(
+                (area.center().x - text.center().x).abs() <= 1.,
+                "{value} at {width} {text:?} {area:?}"
+            );
+        }
+        if width >= 976. {
+            for (period, p95) in [("Session", "0.249 ms"), ("Last 5 s", "0.200 ms")] {
+                assert!((first(period).center().x - first(p95).center().x).abs() <= 1.);
+            }
+        }
+        assert!(first("Real vs plan").top() < first("Generated vs plan").top());
+        assert!(first("Generated vs plan").top() < first("Real gap vs plan").top());
         for (i, title) in ["Sent to driver", "Shown on screen"]
             .into_iter()
             .enumerate()
