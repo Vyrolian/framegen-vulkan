@@ -17,7 +17,7 @@ wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 x11rb = { version = "0.13.2", default-features = false, features = ["dri3", "present", "randr"] }
 
 [features]
-driver-probe = ["ash/linked"]
+driver-probe = ["ash/linked", "ash/std"]
 flow-probe = ["driver-probe", "fgvk-backend/flow-override"]
 
 [[example]]
@@ -30,6 +30,10 @@ crate-type = ["cdylib"]
 
 [[example]]
 name = "private-probe"
+required-features = ["driver-probe"]
+
+[[example]]
+name = "isolated-direct"
 required-features = ["driver-probe"]
 
 [[example]]

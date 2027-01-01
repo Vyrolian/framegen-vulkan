@@ -6,6 +6,16 @@ This chapter defines the generator: how its work is described, recorded and sync
 
 What the optical flow shaders calculate is defined by their GLSL sources in `engine/rust/backend/shaders/sleet`, together with the trained weights in the `.f32` files there. The [code map](../RENDERER-ARCHITECTURE.md#built-in-midpoint-motion-model) explains their methods and their proofs. This chapter defines everything around them.
 
+## Isolated Direct experiment
+
+The `isolated-direct` example in `engine/rust/dispatch/examples` is a hardware probe for RADV. The installed layer does not select this route. Build the example with the `driver-probe` feature and run it only inside a sandbox with a private Wayland compositor and an AMD render node. Leave the implicit layer disabled. The probe requires Vulkan 1.3, a graphics queue, a separate compute family with presentation support, a MAILBOX surface with RGBA8 storage images, and opaque FD memory and semaphore sharing on the same physical GPU.
+
+The graphics device draws two alternating source images. The display device imports both dedicated allocations. A binary semaphore and matching external queue family barriers transfer each source to the display device. Sleet reads the pair and writes the generated frame straight into a swapchain image. The display queue copies the real frame and releases the previous source back to graphics with a second semaphore. The current source stays available for the next interpolation. Each queue fences its own command buffer reuse. Only the display device acquires or presents screen images.
+
+Use `verify` to compare every pixel of seven Direct outputs with private Sleet outputs copied to the screen, and to check all eight real frames. Use `bench` for 120 sources without readback. The first source has no predecessor. The remaining 119 have one generated output each. The benchmark waits for the generation timeline and spaces the real output one interval after a late generated one. The `free` control keeps the original fixed deadlines even after a stall. Neither mode uses presentation feedback to time submissions. Feedback is diagnostic and a missing final callback is unscored.
+
+The `shared` control uses the same two queue families on a single logical device, with ordinary family transfers and no external imports. Both configurations use FP16 and 1280×720 by default. The options `fp32` and `qhd` select full precision and 2560×1440. Set `load=N` for 0 to 64 additional graphics clears per source and `slot=N` for 1,000 to 50,000 microseconds per output. These synthetic rates do not measure game latency or prove physical scanout behavior.
+
 ## What the generator is given
 
 | Item | Rule |
