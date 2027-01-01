@@ -255,7 +255,7 @@ Presentation is true FIFO. In FIFO present mode every generated and real output 
 
 ## Wayland output selection
 
-Set `FGVK_ISOLATED_OVERLAP=1` at launch to try [overlapping generation on a separate RADV device](spec/swapchain.md#separate-presentation-device). This experiment is off by default. It requires Direct, fixed 2×, IMMEDIATE or MAILBOX and an active game FPS cap, including one set automatically from refresh. It can improve throughput when generation takes longer than one output interval. Near the refresh ceiling a fixed-refresh compositor can still discard frames. Optimized game waits remain independently configurable.
+Set `FGVK_ISOLATED_OVERLAP=1` at launch to try [overlapping generation on a separate RADV device](spec/swapchain.md#separate-presentation-device). This experiment is off by default. It supports Direct and Copy, fixed 2×–5× and Target FPS, with or without a cap, in IMMEDIATE, MAILBOX, FIFO and FIFO_RELAXED. When the game is ready, the next generation can start between two outputs of the current batch. This can improve throughput under load and increase latency in lighter scenes. A compositor can still replace pending frames in MAILBOX. Optimized game waits remain independently configurable. Unset the variable to restore normal scheduling.
 
 NVIDIA Kepler and Maxwell cards, including the GTX 900 series, always use graphics output. This takes precedence over output route and copy queue settings. If a private graphics queue is unavailable, the game keeps its own presentation path.
 

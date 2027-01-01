@@ -251,8 +251,12 @@ impl Plan {
             self.per_image,
             steady.rules(),
         );
-        let slots = if self.window && self.least > 0 {
-            slots.pair_floor(previous, Duration::from_nanos(self.least / 2))
+        let slots = if self.window && released && self.least > 0 {
+            slots.cap_floor(
+                previous,
+                outputs,
+                Duration::from_nanos(self.least / outputs as u64),
+            )
         } else {
             slots
         };

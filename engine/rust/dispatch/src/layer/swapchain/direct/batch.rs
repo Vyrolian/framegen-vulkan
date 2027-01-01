@@ -263,7 +263,9 @@ impl Group {
             }
             let ordinal = if real { 0 } else { index + 1 };
             self.present_output(request, suboptimal, ordinal, target, slot, &steps)?;
-            if ordinal == 1 {
+            // A late producer can still meet a later gap at 3× and above.
+            // The first successful grant closes this batch's window.
+            if !real && index + 1 < outputs {
                 if let Some(plan) = frame {
                     plan.between_outputs();
                 }

@@ -122,7 +122,7 @@ Each game image has one dedicated allocation with a matching image on the displa
 
 By default the producer waits for the worker to hand off the preceding batch before it submits the next generation on this device. This keeps the following generation off the previous batch's implicit fences. There is no wait for a compositor timestamp or physical scanout.
 
-The opt-in `FGVK_ISOLATED_OVERLAP=1` experiment allows a [single earlier submission](frame.md#admission) between the generated present and real image acquisition. The generated frame still goes straight into a screen image. The real copy still uses the selected worker queue. It needs no additional device, queue, image or copy.
+The opt-in `FGVK_ISOLATED_OVERLAP=1` experiment allows a [single earlier submission](frame.md#admission) between a generated present and acquisition of the following image. Direct generation keeps its existing readiness check and Copy keeps the acquire semaphore wait on the GPU. The real copy still uses the selected worker queue. The experiment needs no additional device, queue, image or copy. On retirement the renderer logs `overlapped_submissions`, the number of successful submissions during these gaps. This count does not measure simultaneous GPU execution.
 
 ### DMA-BUF route
 

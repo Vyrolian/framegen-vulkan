@@ -129,14 +129,20 @@ impl Slots {
         }
     }
 
-    /// An isolated pair can finish a slot earlier because it started before
-    /// the real copy. That head start doesn't increase the display rate.
-    pub(super) fn pair_floor(mut self, previous: Option<Last>, step: Duration) -> Self {
+    /// An isolated batch can finish early because it started during
+    /// the previous batch. That head start doesn't increase the display rate.
+    pub(super) fn cap_floor(
+        mut self,
+        previous: Option<Last>,
+        count: usize,
+        step: Duration,
+    ) -> Self {
         if let Some(last) = previous.filter(|_| self.compressed) {
             let at = last.base(step);
             if self.times[0] < at + step {
-                self.times[0] = at + step;
-                self.times[1] = at + step * 2;
+                for (i, slot) in self.times[..count].iter_mut().enumerate() {
+                    *slot = at + step * (i as u32 + 1);
+                }
             }
         }
         self
@@ -251,7 +257,7 @@ impl Slots {
 }
 
 #[test]
-fn overlapping_pairs_keep_the_cap_but_do_not_postpone_late_work() {
+fn overlapping_batches_keep_the_cap_but_do_not_postpone_late_work() {
     let base = Instant::now();
     let last = Some(Last {
         slot: base,
@@ -260,9 +266,13 @@ fn overlapping_pairs_keep_the_cap_but_do_not_postpone_late_work() {
     let step = Duration::from_millis(4);
     for (ready, first) in [(1, 4), (5, 5)] {
         let times = std::array::from_fn(|i| base + Duration::from_millis(ready) + step * i as u32);
-        let slots = Slots::new(times, 2, true, last).pair_floor(last, step);
-        assert_eq!(slots.last(1), base + Duration::from_millis(first));
-        assert_eq!(slots.last(2), slots.last(1) + step);
+        for count in 2..=MAX {
+            let slots = Slots::new(times, count, true, last).cap_floor(last, count, step);
+            assert_eq!(slots.last(1), base + Duration::from_millis(first));
+            for i in 2..=count {
+                assert_eq!(slots.last(i), slots.last(i - 1) + step);
+            }
+        }
     }
 }
 

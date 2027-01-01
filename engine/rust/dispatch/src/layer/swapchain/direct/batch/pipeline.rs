@@ -70,6 +70,12 @@ impl Plan {
     }
 }
 
+/// A batch can offer the gap after a generated present only when
+/// another image remains to be acquired by the worker.
+fn has_gap(generated: usize, real: bool) -> bool {
+    generated >= 2 || generated == 1 && real
+}
+
 impl Drop for Plan {
     fn drop(&mut self) {
         // Also release a waiting producer on skips and failed deliveries.
@@ -255,8 +261,12 @@ impl PresentMode {
         )
     }
 
+    fn paced_output(&self) -> bool {
+        self.immediate_or_mailbox() || ordered(self.output())
+    }
+
     fn fixed_timing(&self, target: u32) -> bool {
-        target == 0 && (self.immediate_or_mailbox() || ordered(self.output()))
+        target == 0 && self.paced_output()
     }
 
     /// Shifting a late capped pair together puts all the variation in the
@@ -332,6 +342,7 @@ pub(super) struct Producer {
     /// Batches that may be unfinished when the next one is admitted.
     ahead: usize,
     isolated_overlap: bool,
+    overlapped: u64,
     window: Option<usize>,
     ids: Arc<Delivery>,
     pub stopping: Arc<AtomicBool>,
@@ -375,6 +386,7 @@ impl Producer {
             ahead: 0,
             isolated_overlap: d.pool.crossing.is_some()
                 && std::env::var_os("FGVK_ISOLATED_OVERLAP").is_some_and(|s| s == "1"),
+            overlapped: 0,
             window: None,
             ids,
             stopping: d.resources.stopping.clone(),
@@ -391,6 +403,12 @@ impl Producer {
     }
 
     pub fn restore(self, d: &mut Direct) {
+        if self.isolated_overlap {
+            log!(
+                "framegen-vulkan: separate presentation device overlapped_submissions={}",
+                self.overlapped
+            );
+        }
         if self.depth > 0 || self.failure.is_some() {
             log!(
                 "framegen-vulkan: mixed render sets={} peak_pending={} oldest_joins={}",
@@ -540,7 +558,11 @@ impl Producer {
             Ok(staged) => staged,
             Err(error) => return self.fail(error),
         };
+        let overlapped = window.is_some();
         drop(window);
+        if overlapped {
+            self.overlapped += 1;
+        }
         let behind = turn.deadline.is_some() && behind(worker.depth(), self.mode.output());
         // Keep the source deadline for the present wait below.
         let within = turn.deadline.filter(|_| {
@@ -550,9 +572,8 @@ impl Producer {
         let mut plan = self.plan(count, set, &turn, within);
         if self.isolated_overlap
             && self.can_overlap()
-            && plan.released()
-            && count == 1
-            && written.generated.is_some()
+            && has_gap(count, plan.resampled.is_none_or(|batch| batch.real))
+            && !metadata.targeted()
             && written.real.is_none()
         {
             self.published[set].window.arm();
@@ -564,8 +585,10 @@ impl Producer {
         let refresh_paced = plan.refresh_paced;
         let overlap = plan.released() || plan.resampled.is_some() || refresh_paced;
         let next_ahead = ahead(overlap, behind || refresh_paced);
-        if overlap {
+        if overlap || overlapped {
             // The worker sees by this value that the next batch has finished.
+            // A capped successor submitted in a gap is also observable,
+            // even if it won't allow another early admission itself.
             let end = match plan.resampled {
                 Some(_) => plan.generated.finished(),
                 None => plan.generated.ready().unwrap_or(0),
@@ -604,7 +627,7 @@ impl Producer {
         }
         // Acquired WSI images on RADV can inherit every submission on the
         // display device. Only allow one successor, and only if the
-        // worker can exclude it from both of the previous pair's images.
+        // worker can submit it between two lower images.
         self.ahead = if self.pool.crossing.is_some() {
             usize::from(self.window.is_some())
         } else {
@@ -659,12 +682,7 @@ impl Producer {
 
     fn can_overlap(&self) -> bool {
         let p = self.live.runtime.applied();
-        p.active()
-            && p.resources.multiplier == Multiplier::Two
-            && p.resources.target == 0
-            && self.live.interval() != 0
-            && self.mode.immediate_or_mailbox()
-            && !self.live.runtime.replacing()
+        p.active() && self.mode.paced_output() && !self.live.runtime.replacing()
     }
 
     /// The last submission before a present stands for the frame, until the
@@ -868,6 +886,23 @@ fn ordered(mode: vk::PresentModeKHR) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gap_requires_a_generated_output_and_a_following_image() {
+        for generated in 0..MAX {
+            for real in [false, true] {
+                assert_eq!(has_gap(generated, real), generated + usize::from(real) >= 2);
+            }
+        }
+        for (mode, _) in per_image_modes() {
+            assert!(mode.paced_output());
+        }
+        assert!(!PresentMode {
+            requested: vk::PresentModeKHR::FIFO,
+            forced: Some(vk::PresentModeKHR::SHARED_DEMAND_REFRESH),
+        }
+        .paced_output());
+    }
 
     #[test]
     fn history_only_successor_can_be_watched_but_cannot_replace() {

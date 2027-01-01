@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2027 Vyrolian
-//! One opportunity per set to submit between the two WSI images on RADV.
+//! Grant one submission per set between consecutive WSI images on RADV.
 //! Never wait for a game that hasn't already reached its submission.
 use std::sync::{Condvar, Mutex};
 
@@ -37,7 +37,7 @@ impl Window {
         *phase = Phase::Pending;
     }
 
-    /// Called after the generated present returns, before acquiring the real
+    /// Called after a generated present returns, before acquiring the next
     /// image. An absent producer must never hold up that acquisition.
     pub fn offer(&self) {
         let mut phase = self.phase.lock().unwrap();
@@ -52,7 +52,7 @@ impl Window {
         }
     }
 
-    /// Missing the offer, a skipped G1 or a failed present all fall back to
+    /// Missing every offer, skipped outputs or a failed present all fall back to
     /// waiting for the end of the packet. Only the worker can grant entry.
     pub fn enter(&self, eligible: bool) -> Option<Submission<'_>> {
         let mut phase = self.phase.lock().unwrap();
@@ -114,6 +114,22 @@ mod tests {
             window.close();
             assert!(late.join().unwrap());
         });
+    }
+
+    #[test]
+    fn a_late_producer_can_use_a_later_gap_only_once() {
+        let window = Window::default();
+        window.arm();
+        window.offer();
+        thread::scope(|s| {
+            let producer = s.spawn(|| window.enter(true).is_some());
+            wait_for_producer(&window);
+            window.offer();
+            assert!(producer.join().unwrap());
+        });
+        window.offer();
+        assert!(*window.phase.lock().unwrap() == Phase::Closed);
+        assert!(window.enter(true).is_none());
     }
 
     #[test]
