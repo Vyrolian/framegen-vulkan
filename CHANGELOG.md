@@ -2,6 +2,14 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
+## 2.8.0
+
+- **AMD presentation.** On supported RADV setups, a second Vulkan device on the same GPU handles presentation and can start the next generation between presentations. Both settings are configurable per GPU.
+- **AMD Anti-Lag.** Target FPS can align the game's input timing with the output schedule while respecting the game's Anti-Lag FPS limit.
+- **Pacing and Direct generation.** Fixed 3× and 5× avoid an extra wait at full FIFO refresh. Direct supports compatible Lossless Scaling HDR10 output and per-queue display image counts and reservations.
+- **Diagnostics.** Live readings separate schedule accuracy, driver submissions and on-screen timing. Anti-Lag latency estimates clear when the game disables Anti-Lag.
+- **Compatibility.** Fixed queue ownership and duplicate presentation fence submissions, and added support for Zink color attachment feedback.
+
 ## 2.7.0
 
 - **Direct generation and frame copies.** The built-in renderer can skip the first generated frame's copy. Compute output can use a separate copy queue on NVIDIA and Mesa. Supported HDR10 paths keep images in their packed format.
