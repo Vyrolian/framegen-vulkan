@@ -54,7 +54,14 @@ impl App {
             ),
             View::Readings(rows) => {
                 if let Some(device) = self.live.routes.and_then(|r| r.device) {
-                    hint(ui, &device.label());
+                    ui.add(
+                        Label::new(
+                            RichText::new(device.label())
+                                .small()
+                                .color(palette.subtext0),
+                        )
+                        .truncate(),
+                    );
                 }
                 for row in rows {
                     match row {
@@ -62,10 +69,14 @@ impl App {
                             ui,
                             readings,
                             ["Session", "Last 5 s"],
-                            "Session resets when frame generation changes. A dash means no samples.",
+                            "Timings show medians unless labeled. Hover for details. A dash means insufficient data.",
                         ),
+                        Row::Display(_) => {
+                            ui.add(Label::new(row.to_string()).truncate())
+                                .on_hover_text("Latest compositor feedback. Direct scanout uses the zero-copy flag. Tearing means the VSync flag was clear. This cannot confirm a visible tear. A dash means no current feedback.");
+                        }
                         Row::Text(text) => {
-                            ui.label(text);
+                            ui.add(Label::new(text).truncate());
                         }
                         Row::Needs { reading, checkbox } => {
                             ui.horizontal(|ui| {
@@ -141,10 +152,13 @@ pub(crate) fn readings_table(
                 .ceil()
         };
         let room = (ui.available_width() - 12.0).max(0.0);
-        let column = (measure("Unreliable", TextStyle::Monospace) + 1.0).min(room * 0.32);
+        let column = (measure("123.456 ms", TextStyle::Monospace) + 1.0).min(room * 0.32);
+        fn caption(r: &Reading) -> &str {
+            r.label.strip_suffix(" — median").unwrap_or(&r.label)
+        }
         let name = readings
             .iter()
-            .map(|r| measure(&r.label, TextStyle::Body))
+            .map(|r| measure(caption(r), TextStyle::Body))
             .fold(0.0, f32::max)
             .min(room - 2.0 * column);
         let row = |ui: &mut Ui, label: &str, values: [&str; 2], strong: bool, header: bool| {
@@ -191,8 +205,14 @@ pub(crate) fn readings_table(
                 if r.group {
                     ui.add(egui::Separator::default().spacing(4.0));
                 }
-                row(ui, &r.label, [&r.session, &r.recent], r.emphasis, false)
-                    .on_hover_text(r.detail);
+                row(ui, caption(r), [&r.session, &r.recent], r.emphasis, false).on_hover_ui(|ui| {
+                    ui.label(r.detail);
+                    for (column, extra) in columns.iter().zip(&r.extra) {
+                        if !extra.is_empty() {
+                            ui.label(format!("{column} · {extra}"));
+                        }
+                    }
+                });
             }
         });
         hint(ui, footnote);
@@ -206,6 +226,7 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
         session: a.into(),
         recent: b.into(),
         detail: "readings",
+        extra: Default::default(),
         emphasis: true,
         group: false,
     };
@@ -225,7 +246,7 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
                 &[
                     line("Game FPS", "84.19", "153.47"),
                     line("Real frame gap change — median", "1.05 ms", "0.21 ms"),
-                    line("Display timing", "Unreliable", "Unreliable"),
+                    line("Real GPU copy", "123.456 ms", "123.456 ms"),
                 ],
                 ["Session", "Last 5 s"],
                 "",
@@ -233,16 +254,16 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
         });
         // A headless layout test has no GPU to receive the font atlas.
         result.textures_delta.clear();
-        let warnings = result
+        let full_times = result
             .shapes
             .iter()
             .filter(|s| {
                 matches!(&s.shape,
-                    egui::Shape::Text(t) if t.galley.text() == "Unreliable" && !t.galley.elided
+                    egui::Shape::Text(t) if t.galley.text() == "123.456 ms" && !t.galley.elided
                 )
             })
             .count();
-        assert_eq!(warnings, 2, "truncated display status at width {width}");
+        assert_eq!(full_times, 2, "truncated GPU time at width {width}");
         let position = |value: &str| {
             result
                 .shapes
@@ -264,7 +285,7 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
         assert!((recent.right() - position("0.21 ms").right()).abs() <= 1.);
         assert!(session.right() < recent.left() && recent.right() <= width + 1.);
         // A wide window does not pull the numbers away from their labels.
-        let label = position("Real frame gap change — median");
+        let label = position("Real frame gap change");
         assert!(width < 500. || second.left() - label.right() < 60.);
         assert!(recent.right() - session.right() < 100.);
     }

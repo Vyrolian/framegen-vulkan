@@ -293,7 +293,7 @@ fn multiplier_three_uses_evenly_spaced_targets() {
 }
 
 #[test]
-fn flag_shares_and_discards_come_from_presented_records() {
+fn latest_flags_and_discards_come_from_presented_records() {
     let dir = Scratch::new("flags");
     let name = snapshot_name(own());
     let path = dir.path().join(&name);
@@ -310,13 +310,9 @@ fn flag_shares_and_discards_come_from_presented_records() {
     let mut follower = follow(dir.path(), own());
     poll_path(&mut follower, &path);
     let texts = texts(follower.view());
-    assert_row(&texts, "Direct scanout: 100%");
-    assert_row(&texts, "Compositor sync flag: 50%");
+    assert_row(&texts, "Direct scanout  true  ·  Tearing  true");
     assert_row(&texts, "Discarded: 1");
-    assert!(
-        texts.iter().all(|text| !text.contains("tearing")),
-        "the flag never proves tearing: {texts:#?}"
-    );
+    assert!(!texts.iter().any(|text| text.contains('%')));
 }
 
 #[test]
@@ -617,7 +613,7 @@ fn panel(session: &str, recent: &str) -> Vec<Row> {
 }
 
 #[test]
-fn unreliable_display_hides_only_empty_display_series() {
+fn display_outages_leave_the_same_rows_in_the_same_order() {
     let missing = || Period {
         submission: Submission {
             unreliable: true,
@@ -633,14 +629,25 @@ fn unreliable_display_hides_only_empty_display_series() {
         .any(|r| r.label == "Submission midpoint error — median" && r.recent == "8 µs"));
     assert!(rows.iter().any(|r| r.label == "Real GPU copy — median"));
     for label in ["Midpoint error", "Real frame gap change", "Present latency"] {
-        assert!(!rows.iter().any(|r| r.label.starts_with(label)));
+        assert!(rows
+            .iter()
+            .any(|r| r.label.starts_with(label) && r.session == "—" && r.recent == "—"));
     }
     let mut recovered = missing();
     recovered.submission.unreliable = false;
     recovered.midpoint = Some([70, 120, 190]);
     recovered.gap = Some([100, 300, 600]);
     recovered.simulation = Some([16000, 17000, 20000]);
+    let before = rows;
     let rows = table([missing(), recovered]);
+    assert!(before
+        .iter()
+        .map(|r| (&r.label, r.group))
+        .eq(rows.iter().map(|r| (&r.label, r.group))));
+    assert!(rows
+        .iter()
+        .all(|r| !r.label.contains("samples") && !r.label.contains("Display timing")));
+    assert_eq!(rows.iter().filter(|r| r.label.ends_with("p95")).count(), 2);
     for label in [
         "Midpoint error",
         "Real frame gap change",
@@ -659,22 +666,25 @@ fn anti_lag_estimates_keep_their_own_context_and_endpoint() {
         "{RECENT}\nfgvk-live-antilag version=1 context=17 recent submit=31100,32200,33300 screen=-"
     );
     let rows = panel(&session, &recent);
-    let [_, Row::Table(readings)] = rows.as_slice() else {
+    let [_, Row::Display(None), Row::Table(readings)] = rows.as_slice() else {
         panic!()
     };
     let row = |label| readings.iter().find(|r| r.label == label).unwrap();
     assert_eq!(row("Anti-Lag to submit (est.) — median").session, "24.1 ms");
-    assert_eq!(row("Anti-Lag to submit (est.) — p99").recent, "33.3 ms");
-    assert_eq!(row("Anti-Lag to screen (est.) — p95").session, "33.1 ms");
+    assert!(row("Anti-Lag to submit (est.) — median").extra[1].contains("p99 33.3 ms"));
+    assert!(row("Anti-Lag to screen (est.) — median").extra[0].contains("p95 33.1 ms"));
     assert_eq!(row("Anti-Lag to screen (est.) — median").recent, "—");
     let rows = panel(
         &session.replace("context=17 session submit=", "context=19 session submit="),
         RECENT,
     );
-    let [_, Row::Table(readings)] = rows.as_slice() else {
+    let [_, Row::Display(None), Row::Table(readings)] = rows.as_slice() else {
         panic!()
     };
-    assert!(!readings.iter().any(|r| r.label.contains("Anti-Lag")));
+    assert!(readings
+        .iter()
+        .filter(|r| r.label.contains("Anti-Lag"))
+        .all(|r| r.session == "—" && r.recent == "—"));
 }
 
 #[test]
@@ -682,17 +692,17 @@ fn anti_lag_sample_counts_limit_each_tail_independently() {
     let session = format!("{STATS}\nfgvk-live-antilag version=2 context=17 session submit_count=100 screen_count=2 submit=24100,25200,26300 screen=32400,33100,35900");
     let recent = format!("{RECENT}\nfgvk-live-antilag version=2 context=17 recent submit_count=20 screen_count=0 submit=31100,32200,33300 screen=-");
     let rows = panel(&session, &recent);
-    let [_, Row::Table(readings)] = rows.as_slice() else {
+    let [_, Row::Display(None), Row::Table(readings)] = rows.as_slice() else {
         panic!()
     };
     let row = |label| readings.iter().find(|r| r.label == label).unwrap();
-    assert_eq!(row("Anti-Lag screen samples").session, "2");
-    assert_eq!(row("Anti-Lag screen samples").recent, "0");
-    assert_eq!(row("Anti-Lag to submit (est.) — p99").session, "26.3 ms");
-    assert_eq!(row("Anti-Lag to submit (est.) — p95").recent, "32.2 ms");
-    assert_eq!(row("Anti-Lag to submit (est.) — p99").recent, "—");
-    assert_eq!(row("Anti-Lag to screen (est.) — median").session, "32.4 ms");
-    assert_eq!(row("Anti-Lag to screen (est.) — p95").session, "—");
+    let screen = row("Anti-Lag to screen (est.) — median");
+    let submit = row("Anti-Lag to submit (est.) — median");
+    assert_eq!(screen.extra, ["2 samples", "0 samples"]);
+    assert!(submit.extra[0].contains("p99 26.3 ms"));
+    assert!(submit.extra[1].contains("p95 32.2 ms"));
+    assert!(!submit.extra[1].contains("p99"));
+    assert_eq!(screen.session, "32.4 ms");
 }
 
 #[test]
@@ -700,15 +710,21 @@ fn host_timing_and_display_counts_have_distinct_sources() {
     let session=format!("{STATS}\nfgvk-live-submit version=1 context=17 session unreliable=1 midpoint=9,22,55 multi=-\nfgvk-live-host version=1 context=17 session mid=2 multi=0 gap_count=1 latency=3 gap=60,201,800 delay=17890,23000,25400");
     let recent=format!("{RECENT}\nfgvk-live-host version=1 context=18 recent mid=1 multi=0 gap_count=0 latency=2 gap=1,2,3 delay=4,5,6");
     let rows = panel(&session, &recent);
-    let [_, Row::Table(table)] = rows.as_slice() else {
+    let [_, Row::Display(None), Row::Table(table)] = rows.as_slice() else {
         panic!()
     };
+    for (label, count) in [
+        ("Midpoint error", 2),
+        ("Real frame gap change", 1),
+        ("Present latency", 3),
+    ] {
+        let row = table.iter().find(|r| r.label.starts_with(label)).unwrap();
+        assert!(row.extra[0].starts_with(&format!("{count} sample")));
+        assert!(!row.extra[1].contains("sample"));
+    }
     for (name, value) in [
-        ("Display midpoint samples", "2"),
-        ("Real gap samples", "1"),
-        ("Present latency samples", "3"),
         ("Game present to submit — median", "17.89 ms"),
-        ("Real submit gap change — p95", "0.20 ms"),
+        ("Real submit gap change — median", "0.06 ms"),
     ] {
         let r = table.iter().find(|r| r.label == name).unwrap();
         assert_eq!(r.session, value);
@@ -722,20 +738,44 @@ fn submission_stats_are_optional_and_match_the_context() {
         &format!("{STATS}\nfgvk-live-submit version=1 context=17 session unreliable=1 midpoint=12,123,456 multi=-"),
         &format!("{RECENT}\nfgvk-live-submit version=1 context=18 recent unreliable=0 midpoint=22,222,333 multi=-"),
     );
-    let [_, Row::Table(table)] = rows.as_slice() else {
+    let [_, Row::Display(None), Row::Table(table)] = rows.as_slice() else {
         panic!()
     };
     let find = |label: &str| table.iter().find(|r| r.label == label).unwrap();
-    assert_eq!(find("Display timing").session, "Partial");
+    assert!(find("Midpoint error — median").extra[0].contains("Invalid display times excluded"));
     let row = find("Submission midpoint error — median");
     assert_eq!(row.session, "12 µs");
     assert_eq!(row.recent, "—");
 }
 
 #[test]
+fn current_flags_use_the_latest_matching_feedback_even_in_the_first_window() {
+    let events = [
+        request(1, 1, 0, 10),
+        presented(1, 12, 15),
+        request(2, 2, 1, 13),
+        presented(2, 14, 6),
+        request(3, 3, 0, 16).replace("context=17", "context=18"),
+        presented(3, 18, 15),
+    ]
+    .join("\n");
+    let rows = panel(STATS, &format!("{RECENT}\n{events}"));
+    assert_eq!(rows[1], Row::Display(Some(6)));
+    assert_eq!(
+        rows[1].to_string(),
+        "Direct scanout  false  ·  Tearing  true"
+    );
+    assert_eq!(
+        Row::Display(Some(15)).to_string(),
+        "Direct scanout  true  ·  Tearing  false"
+    );
+    assert_eq!(panel(STATS, RECENT)[1], Row::Display(None));
+}
+
+#[test]
 fn stats_match_the_session_and_recent_readings() {
     let rows = panel(STATS, RECENT);
-    let [Row::Text(mode), Row::Table(table)] = rows.as_slice() else {
+    let [Row::Text(mode), Row::Display(None), Row::Table(table)] = rows.as_slice() else {
         panic!("{rows:?}")
     };
     assert_eq!(
@@ -751,18 +791,22 @@ fn stats_match_the_session_and_recent_readings() {
         ("Real frame gap change — p99", "1.03 ms", "1.11 ms"),
         ("Simulation latency — median", "29.6 ms", "19.7 ms"),
         ("Real GPU copy — median", "0.197 ms", "0.109 ms"),
-        ("Real GPU copy — p95", "0.249 ms", "0.200 ms"),
-        ("Real GPU copy — p99", "0.351 ms", "0.333 ms"),
-        ("Direct scanout", "98%", "100%"),
+        ("Present latency — median", "24.0 ms", "14.0 ms"),
         ("Lost frames", "0", "0"),
         ("Skipped generation", "3", "1"),
     ] {
         let r = table.iter().find(|r| r.label == label).unwrap();
         assert_eq!((r.session.as_str(), r.recent.as_str()), (a, b), "{label}");
     }
+    let copy = table
+        .iter()
+        .find(|r| r.label == "Real GPU copy — median")
+        .unwrap();
+    assert!(copy.extra[0].contains("p95 0.249 ms"));
+    assert!(copy.extra[1].contains("p99 0.333 ms"));
     assert!(table
         .iter()
-        .all(|r| !r.label.starts_with("Present latency")));
+        .all(|r| !r.label.contains("scanout") && !r.label.contains("sync flag")));
 }
 
 #[test]
@@ -771,12 +815,12 @@ fn live_table_keeps_only_real_latency_even_with_legacy_means() {
         &format!("fgvk-live-latency version=2 simulation real 7.2 6.1 generated 4.8 5.3\n{STATS}"),
         RECENT,
     );
-    let [Row::Text(_), Row::Table(table)] = rows.as_slice() else {
+    let [Row::Text(_), Row::Display(None), Row::Table(table)] = rows.as_slice() else {
         panic!("{rows:?}")
     };
     assert_eq!(
         table.iter().filter(|r| r.label.contains("latency")).count(),
-        3
+        2
     );
     assert!(table.iter().all(|r| !r.label.contains("generated mean")));
 }

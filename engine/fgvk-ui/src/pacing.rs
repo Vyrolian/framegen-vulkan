@@ -616,10 +616,7 @@ impl Log {
         let game = &self.game[within(&self.game, period, |&at| at)];
         let outputs = &self.outputs[within(&self.outputs, period, |&(at, _)| at)];
         let lost = within(&self.lost, period, |&at| at).len() as u64;
-        let share = |flag| {
-            let count = shown.iter().filter(|(_, flags)| flags & flag != 0).count();
-            (!shown.is_empty()).then(|| 100.0 * count as f64 / shown.len() as f64)
-        };
+
         let spread = |kind| Some(self.spread(kind, period)?.map(|ns| (ns + 500) / 1000));
         Period {
             anti_lag: live::AntiLag {
@@ -657,8 +654,6 @@ impl Log {
                 .iter()
                 .filter_map(|(_, m)| m.skipped)
                 .reduce(u64::saturating_add),
-            scanout: share(ZERO_COPY),
-            vsync: share(VSYNC),
             midpoint: spread(Timing::Midpoint),
             gap: spread(Timing::GapChange),
             simulation: spread(Timing::Simulation),
@@ -678,6 +673,7 @@ impl Log {
                 session,
                 recent,
                 detail,
+                extra: Default::default(),
                 emphasis: first,
                 group: first,
             });
@@ -742,14 +738,7 @@ impl Log {
                 continue;
             }
             let values = periods.map(|p| self.spread(kind, p?));
-            for (index, percentile) in ["median", "p95", "p99"].into_iter().enumerate() {
-                add(
-                    format!("{name} — {percentile}"),
-                    values.map(|v| v.map(|v| ms(v[index]))),
-                    detail,
-                    index == 0,
-                );
-            }
+            add(format!("{name} — median"),values.map(|v| v.map(|v| ms(v[0]))),detail,false);
         }
         rows
     }
@@ -921,10 +910,9 @@ pub(crate) mod tests {
             ("Simulation latency — median", "23.0 ms"),
             ("Real GPU copy — median", "0.300 ms"),
             ("Lost frames", "1"),
-            ("Direct scanout", "100%"),
             ("Generated latency — median", "18.20 ms"),
             ("Reflex hold — median", "5.00 ms"),
-            ("Sent late — p99", "0.10 ms"),
+            ("Sent late — median", "0.10 ms"),
             ("Longest displayed gap", "10.00 ms"),
         ] {
             assert_eq!(value(&log, whole.clone(), label), expected, "{label}");
@@ -1029,9 +1017,16 @@ pub(crate) mod tests {
         assert!(!log.period(&(0..14 * MS)).submission.unreliable);
         let bad_part = 15 * MS..log.length;
         let rows = log.table([Some(&full), Some(&bad_part)]);
-        let quality = rows.iter().find(|r| r.label == "Display timing").unwrap();
-        assert_eq!(quality.session, "Partial");
-        assert_eq!(quality.recent, "Unreliable");
+        let timing = rows
+            .iter()
+            .find(|r| r.label == "Midpoint error — median")
+            .unwrap();
+        assert_ne!(timing.session, "—");
+        assert_eq!(timing.recent, "—");
+        assert!(timing
+            .extra
+            .iter()
+            .all(|text| text.contains("Invalid display times excluded")));
     }
 
     #[test]

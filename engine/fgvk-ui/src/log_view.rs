@@ -133,7 +133,7 @@ impl LogView {
             ui,
             &self.table,
             ["Whole log", "Selection"],
-            "The same definitions as the live readings. A dash means no samples.",
+            "Timings show medians unless labeled. Hover for details. A dash means insufficient data.",
         );
     }
 

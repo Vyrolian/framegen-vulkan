@@ -57,6 +57,7 @@ pub enum View {
 #[derive(Debug, PartialEq)]
 pub enum Row {
     Text(String),
+    Display(Option<u64>),
     Table(Vec<Reading>),
     /// A reading with no records in its window: it names the checkbox that writes them.
     Needs {
@@ -69,6 +70,23 @@ impl fmt::Display for Row {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Row::Text(text) => f.write_str(text),
+            Row::Display(flags) => {
+                let state = |mask, set| {
+                    flags.map_or("—", |bits| {
+                        if (bits & mask != 0) == set {
+                            "true"
+                        } else {
+                            "false"
+                        }
+                    })
+                };
+                write!(
+                    f,
+                    "Direct scanout  {}  ·  Tearing  {}",
+                    state(ZERO_COPY, true),
+                    state(VSYNC, false)
+                )
+            }
             Row::Table(rows) => {
                 writeln!(f, "Reading | Session | Last 5 s")?;
                 for row in rows {
@@ -206,6 +224,9 @@ impl Follower {
         for line in snapshot.lines().filter(|line| line.len() <= MAX_LINE) {
             if line.starts_with("fgvk-live-stats version=1 ") {
                 if let Some((index, period)) = stats::parse(line) {
+                    // Statistics precede the window events. Use their context
+                    // to associate requests even in the first one-second window.
+                    readings.context.get_or_insert(period.context);
                     invalid |= periods[index].replace(period).is_some();
                 } else {
                     invalid = true;
@@ -254,6 +275,11 @@ impl Follower {
                 } else {
                     readings.latest.as_ref()?.modes()
                 }];
+                rows.push(if idle {
+                    Row::Display(None)
+                } else {
+                    readings.display()
+                });
                 rows.push(Row::Table(table([session, recent])));
                 return Some((idle, View::Readings(rows)));
             }
@@ -591,9 +617,6 @@ impl Readings {
         let Some(context) = self.context else {
             return;
         };
-        if self.summaries == 0 {
-            return;
-        }
         let tag = self.summaries;
         self.sequence += 1;
         match record {
@@ -640,6 +663,12 @@ impl Readings {
             }),
             _ => {}
         }
+    }
+
+    fn display(&self) -> Row {
+        let shown = self.summaries.saturating_sub(1);
+        let last = self.outputs.iter().rev().find(|output| output.tag == shown);
+        Row::Display(last.map(|output| output.flags))
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -729,22 +758,7 @@ impl Readings {
             }
             return;
         }
-        let count = shown_outputs.len() as f64;
-        let share = |bit: u64| {
-            let set = shown_outputs
-                .iter()
-                .filter(|output| output.flags & bit != 0)
-                .count();
-            100.0 * set as f64 / count
-        };
-        rows.push(Row::Text(format!(
-            "Direct scanout: {:.0}%",
-            share(ZERO_COPY)
-        )));
-        rows.push(Row::Text(format!(
-            "Compositor sync flag: {:.0}%",
-            share(VSYNC)
-        )));
+        rows.push(self.display());
         rows.push(Row::Text(format!("Discarded: {discarded}")));
     }
 
