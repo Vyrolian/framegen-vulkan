@@ -120,7 +120,9 @@ The loader creates the device below the layer. The display device has its own gr
 
 Each game image has one dedicated allocation with a matching image on the display device. The devices share the allocation and three binary semaphores via opaque file descriptors. The game releases the image after the application's waits. The display graphics queue acquires it, runs generation and signals the game's queue before the next game submission can execute. A separate signal and ownership release accompany the last source read, including a history-only release. The game's private queue waits for this signal on reacquisition and transfers ownership back before signaling the application. An unpresented acquisition released by the game needs no second ownership transfer. Per-image timeline values cover the game's submissions during retirement.
 
-The producer waits for the worker to hand off the preceding batch before it submits the next generation on this device. This keeps the following generation off the previous batch's implicit fences. There is no wait for a compositor timestamp or physical scanout.
+By default the producer waits for the worker to hand off the preceding batch before it submits the next generation on this device. This keeps the following generation off the previous batch's implicit fences. There is no wait for a compositor timestamp or physical scanout.
+
+The opt-in `FGVK_ISOLATED_OVERLAP=1` experiment allows a [single earlier submission](frame.md#admission) between the generated present and real image acquisition. The generated frame still goes straight into a screen image. The real copy still uses the selected worker queue. It needs no additional device, queue, image or copy.
 
 ### DMA-BUF route
 

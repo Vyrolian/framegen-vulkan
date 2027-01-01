@@ -251,6 +251,11 @@ impl Plan {
             self.per_image,
             steady.rules(),
         );
+        let slots = if self.window && self.least > 0 {
+            slots.pair_floor(previous, Duration::from_nanos(self.least / 2))
+        } else {
+            slots
+        };
         let since = finish.drawn.unwrap_or(self.arrival);
         let limit = released && !step.is_zero();
         let limit = limit.then(|| since + step * outputs as u32 * 3 + step / 8);

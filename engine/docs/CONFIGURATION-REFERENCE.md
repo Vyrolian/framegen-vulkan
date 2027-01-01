@@ -255,6 +255,8 @@ Presentation is true FIFO. In FIFO present mode every generated and real output 
 
 ## Wayland output selection
 
+Set `FGVK_ISOLATED_OVERLAP=1` at launch to try [overlapping generation on a separate RADV device](spec/swapchain.md#separate-presentation-device). This experiment is off by default. It requires Direct, fixed 2×, IMMEDIATE or MAILBOX and an active game FPS cap, including one set automatically from refresh. It can improve throughput when generation takes longer than one output interval. Near the refresh ceiling a fixed-refresh compositor can still discard frames. Optimized game waits remain independently configurable.
+
 NVIDIA Kepler and Maxwell cards, including the GTX 900 series, always use graphics output. This takes precedence over output route and copy queue settings. If a private graphics queue is unavailable, the game keeps its own presentation path.
 
 On newer cards with the proprietary NVIDIA driver, `compute-wsi` normally copies images on a spare queue that supports transfers and video encoding. FGVK keeps video encoding visible to the game and reserves the queue against ordinary transfer searches where possible. The layer sends only transfer commands there. Select **Transfer** under **Frame copy queue** to use a dedicated transfer queue. If the requested queue is unavailable, the compute queue handles copies too. The presentation queue, pacing and image count stay the same. Graphics and DMA-BUF output use their usual queues.

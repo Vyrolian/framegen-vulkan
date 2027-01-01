@@ -263,6 +263,11 @@ impl Group {
             }
             let ordinal = if real { 0 } else { index + 1 };
             self.present_output(request, suboptimal, ordinal, target, slot, &steps)?;
+            if ordinal == 1 {
+                if let Some(plan) = frame {
+                    plan.between_outputs();
+                }
+            }
             if let Some(deadline) = show.tail {
                 self.operation = "readiness";
                 let plan = frame.ok_or(FAILED)?;

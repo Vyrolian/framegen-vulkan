@@ -129,6 +129,19 @@ impl Slots {
         }
     }
 
+    /// An isolated pair can finish a slot earlier because it started before
+    /// the real copy. That head start doesn't increase the display rate.
+    pub(super) fn pair_floor(mut self, previous: Option<Last>, step: Duration) -> Self {
+        if let Some(last) = previous.filter(|_| self.compressed) {
+            let at = last.base(step);
+            if self.times[0] < at + step {
+                self.times[0] = at + step;
+                self.times[1] = at + step * 2;
+            }
+        }
+        self
+    }
+
     pub(super) fn within(self, limit: Option<Instant>) -> Self {
         Self { limit, ..self }
     }
@@ -234,6 +247,22 @@ impl Slots {
         self.limit.map_or(at, |limit| {
             at.min(previous.map_or(limit, |last| limit.max(last + self.interval / 4)))
         })
+    }
+}
+
+#[test]
+fn overlapping_pairs_keep_the_cap_but_do_not_postpone_late_work() {
+    let base = Instant::now();
+    let last = Some(Last {
+        slot: base,
+        left: base,
+    });
+    let step = Duration::from_millis(4);
+    for (ready, first) in [(1, 4), (5, 5)] {
+        let times = std::array::from_fn(|i| base + Duration::from_millis(ready) + step * i as u32);
+        let slots = Slots::new(times, 2, true, last).pair_floor(last, step);
+        assert_eq!(slots.last(1), base + Duration::from_millis(first));
+        assert_eq!(slots.last(2), slots.last(1) + step);
     }
 }
 

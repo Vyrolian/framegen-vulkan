@@ -37,6 +37,10 @@ Before it handles a present, the producer collects replies:
    - Otherwise one less than there are sets, or than the game has images if those are fewer. This also limits the two cases above.
 4. If more than `ahead` are outstanding, wait until only `ahead` are left. For this admission only, keep the last slot from the final reply received in this step. A target rate batch ending on a real output supplies that slot. Other replies supply none. Without this step the producer also has no slot for the [output count](rate.md#whole-multiples).
 
+The [separate presentation device](swapchain.md#separate-presentation-device) normally overrides `ahead` to zero. With `FGVK_ISOLATED_OVERLAP=1`, it allows one outstanding released Direct pair with a worker-copied real frame at fixed 2× in IMMEDIATE or MAILBOX with an active manual or automatic cap. A pending provider replacement disables the offer.
+
+The producer checks the current mode, cap, profile and replacement state again after reserving the next source. An application timing target prevents early entry. After the generated present returns, the worker grants permission only to a producer already waiting for that set. It waits for the CPU submission to return before acquiring the real image. The producer gives permission back on success or error, before any cap sleep. The mutex is released during GPU submission. A late or ineligible producer waits for packet completion. Dropping the plan also wakes a waiter when the generated output was skipped or delivery failed. The set cannot be reused until its reply has arrived.
+
 The first error that a reply reports is final. Every later present returns it, and [failure handling](lifetime.md#failures) returns the game's image.
 
 ## One present, step by step

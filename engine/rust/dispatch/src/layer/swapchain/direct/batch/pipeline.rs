@@ -30,6 +30,7 @@ use std::{
 };
 
 mod readiness;
+mod window;
 pub(super) use readiness::{Outcome, Progress};
 
 type Worker = Mailbox<Task, Reply>;
@@ -40,6 +41,7 @@ type Published = Arc<[Publication; BATCHES]>;
 struct Publication {
     end: AtomicU64,
     visible: AtomicBool,
+    window: window::Window,
 }
 
 impl Publication {
@@ -60,7 +62,25 @@ impl Publication {
     }
 }
 
+impl Plan {
+    pub(super) fn between_outputs(&self) {
+        if self.window {
+            self.published[self.set].window.offer();
+        }
+    }
+}
+
+impl Drop for Plan {
+    fn drop(&mut self) {
+        // Also release a waiting producer on skips and failed deliveries.
+        if self.window {
+            self.published[self.set].window.close();
+        }
+    }
+}
+
 pub(super) struct Plan {
+    window: bool,
     pub count: usize,
     pub generated: Generated,
     /// Schedule from the first generated image and check later images individually.
@@ -311,6 +331,8 @@ pub(super) struct Producer {
     waited_for: Option<Instant>,
     /// Batches that may be unfinished when the next one is admitted.
     ahead: usize,
+    isolated_overlap: bool,
+    window: Option<usize>,
     ids: Arc<Delivery>,
     pub stopping: Arc<AtomicBool>,
     pub draining: Arc<AtomicBool>,
@@ -351,6 +373,9 @@ impl Producer {
             joins: 0,
             waited_for: None,
             ahead: 0,
+            isolated_overlap: d.pool.crossing.is_some()
+                && std::env::var_os("FGVK_ISOLATED_OVERLAP").is_some_and(|s| s == "1"),
+            window: None,
             ids,
             stopping: d.resources.stopping.clone(),
             draining: d.resources.draining.clone(),
@@ -489,6 +514,18 @@ impl Producer {
         // Recorded before any sleep below. The game may already wait on it.
         self.record_mark(mark, &turn);
         let (queue, swapchain) = (call.queue, call.swapchain);
+        // Admission limits this path to one earlier packet. If it is
+        // still running, the previous set controls when we can submit.
+        let prior = self
+            .window
+            .take()
+            .filter(|_| worker.pending())
+            .map(|set| (self.published.clone(), set));
+        let window = prior.as_ref().and_then(|(sets, set)| {
+            sets[*set]
+                .window
+                .enter(self.can_overlap() && !metadata.targeted())
+        });
         let mut job = match self.pool.present(call.image) {
             Ok(job) => job,
             Err(error) => return self.fail(error),
@@ -503,13 +540,25 @@ impl Producer {
             Ok(staged) => staged,
             Err(error) => return self.fail(error),
         };
+        drop(window);
         let behind = turn.deadline.is_some() && behind(worker.depth(), self.mode.output());
         // Keep the source deadline for the present wait below.
         let within = turn.deadline.filter(|_| {
             let p = self.live.runtime.applied().resources;
             !behind && !self.mode.spread_pair(count, p.multiplier, p.target)
         });
-        let plan = self.plan(count, set, &turn, within);
+        let mut plan = self.plan(count, set, &turn, within);
+        if self.isolated_overlap
+            && self.can_overlap()
+            && plan.released()
+            && count == 1
+            && written.generated.is_some()
+            && written.real.is_none()
+        {
+            self.published[set].window.arm();
+            plan.window = true;
+            self.window = Some(set);
+        }
         // A FIFO present can wait for the preceding frame callback. Permit
         // the next source to start generation during that wait, one set only.
         let refresh_paced = plan.refresh_paced;
@@ -554,10 +603,10 @@ impl Producer {
             return self.fail(error);
         }
         // Acquired WSI images on RADV can inherit every submission on the
-        // display device. Finish handing them off before starting the next
-        // generation on that device. Game rendering remains independent.
+        // display device. Only allow one successor, and only if the
+        // worker can exclude it from both of the previous pair's images.
         self.ahead = if self.pool.crossing.is_some() {
-            0
+            usize::from(self.window.is_some())
         } else {
             next_ahead
         };
@@ -606,6 +655,16 @@ impl Producer {
             token.hold(present_wait);
         }
         Status::SUCCESS
+    }
+
+    fn can_overlap(&self) -> bool {
+        let p = self.live.runtime.applied();
+        p.active()
+            && p.resources.multiplier == Multiplier::Two
+            && p.resources.target == 0
+            && self.live.interval() != 0
+            && self.mode.immediate_or_mailbox()
+            && !self.live.runtime.replacing()
     }
 
     /// The last submission before a present stands for the frame, until the
@@ -751,6 +810,7 @@ impl Producer {
         };
         let p = self.live.runtime.applied().resources;
         Plan {
+            window: false,
             per_image: self.mode.per_image(
                 count,
                 p.multiplier,

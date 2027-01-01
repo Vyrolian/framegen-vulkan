@@ -73,6 +73,11 @@ impl<'a, T> Runtime<'a, T> {
     pub fn applied(&self) -> Profile<'a> {
         self.applied
     }
+    /// A replacement may create GPU resources during the next poll.
+    pub fn replacing(&self) -> bool {
+        self.candidate.is_some()
+    }
+
     pub fn active(&self) -> &T {
         &self.active
     }
