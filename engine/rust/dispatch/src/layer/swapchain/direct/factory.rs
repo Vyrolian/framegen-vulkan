@@ -552,29 +552,49 @@ impl Factory {
         )
     }
 
-    /// Apply the user's allowance after deciding reservations. Neither the
-    /// game's images nor the number of images held ahead can grow here.
-    pub(in crate::layer::swapchain) fn extra_images(
+    fn image_settings(&self, places: bool) -> support::DisplayImages {
+        use Rule::*;
+        let Some(backend) = &self.backend else {
+            return support::DisplayImages {
+                total: 0,
+                generated: 3,
+            };
+        };
+        let rules = backend.tuning().rules;
+        let (total, generated) = match self.copy_mode(backend.requested_copy(), places) {
+            CopyMode::Transfer => (TotalTransfer, ReservedTransfer),
+            CopyMode::Compute => (TotalCompute, ReservedCompute),
+            CopyMode::Graphics => (TotalGraphics, ReservedGraphics),
+            CopyMode::Encode => (TotalEncode, ReservedEncode),
+            CopyMode::Auto => unreachable!("the queue has already been selected"),
+        };
+        support::DisplayImages {
+            total: rules[total].into(),
+            generated: rules[generated].into(),
+        }
+    }
+
+    pub(super) fn generated_slots(&self) -> usize {
+        if !self.uses.draws {
+            0
+        } else if self.uses.places {
+            self.first_slots
+                .min(self.image_settings(true).generated as usize)
+        } else {
+            self.first_slots
+        }
+    }
+
+    pub(in crate::layer::swapchain) fn worker_images(
         &self,
         lower: &vk::SwapchainCreateInfoKHR<'_>,
         modes: &[vk::PresentModeKHR],
-        places: bool,
     ) -> u32 {
         if self.transport().is_some() || !self.independent || lower.min_image_count >= 8 {
             return 0;
         }
-        let Some(backend) = &self.backend else {
-            return 0;
-        };
-        let rules = backend.tuning().rules;
-        let rule = match self.copy_mode(backend.requested_copy(), places) {
-            CopyMode::Transfer => Rule::ExtraTransfer,
-            CopyMode::Compute => Rule::ExtraCompute,
-            CopyMode::Graphics => Rule::ExtraGraphics,
-            CopyMode::Encode => Rule::ExtraEncode,
-            CopyMode::Auto => return 0,
-        };
-        self.support.extra_images(lower, modes, rules[rule])
+        self.support
+            .worker_images(lower, modes, self.image_settings(false))
     }
 
     /// The reservation budget belongs to the lower swapchain.
@@ -585,12 +605,23 @@ impl Factory {
         app: &vk::SwapchainCreateInfoKHR<'_>,
         modes: &[vk::PresentModeKHR],
         allow_packed: bool,
+        retry_base: bool,
     ) -> Option<Ahead> {
         let backend = self.backend.as_ref()?;
         if self.transport().is_some() || self.split().is_none() || !self.independent {
             return None;
         }
-        let draw = backend.first_draw();
+        let places = backend.places_real();
+        let mut settings = self.image_settings(places);
+        if retry_base {
+            settings.total = 0;
+            settings.generated = settings.generated.min(3);
+        }
+        let draw = if settings.generated == 0 {
+            generation::FirstDraw::Disabled
+        } else {
+            backend.first_draw()
+        };
         let packed = allow_packed
             && draw != generation::FirstDraw::Disabled
             && app.image_format == vk::Format::A2B10G10R10_UNORM_PACK32
@@ -598,7 +629,7 @@ impl Factory {
                 .is_ok_and(|color| color.packed_output());
         let wanted = Uses {
             draws: draw.supported(packed),
-            places: backend.places_real(),
+            places,
         };
         if wanted.count() == 0 {
             return None;
@@ -618,7 +649,9 @@ impl Factory {
             .skip(usize::from(!packed))
             .filter(|(uses, packed)| !uses.draws || draw.supported(*packed))
             .filter(|(uses, _)| uses.count() > 0)
-            .find_map(|(uses, packed)| self.support.ahead(app, modes, used, uses, packed));
+            .find_map(|(uses, packed)| {
+                self.support.ahead(app, modes, used, uses, packed, settings)
+            });
         let Some(ahead) = found else {
             log!(
                 "framegen-vulkan: first direct unavailable format={:?} requested={} mode={:?}",
@@ -693,6 +726,9 @@ impl Factory {
             owner.first_slots = ahead.slots;
             owner.packed = ahead.packed;
             owner.uses = ahead.uses;
+            if owner.generated_slots() == owner.first_slots {
+                owner.uses.places = false;
+            }
         }
         let mut resources = Storage::default();
         let setup = resources
@@ -731,6 +767,7 @@ impl Factory {
             }
         };
         if let Some(Ahead { count, uses, .. }) = ahead {
+            let generated = owner.generated_slots();
             let path = if !uses.draws {
                 "none"
             } else if owner.packed {
@@ -741,12 +778,14 @@ impl Factory {
                 "shader"
             };
             log!(
-                "framegen-vulkan: first direct path={path} format={:?} game={} requested={count} lower={} reservations={} real_on_graphics={}",
+                "framegen-vulkan: first direct path={path} format={:?} game={} requested={count} lower={} reservations={} real_on_graphics={} generated_reserved={} real_reserved={}",
                 app.image_format,
                 app.min_image_count,
                 resources.targets.len(),
                 owner.first_slots,
-                uses.places
+                owner.uses.places,
+                generated,
+                owner.first_slots - generated
             );
         }
         // Direct DMA-BUF commits bypass Mesa's WSI. Only a driver-backed

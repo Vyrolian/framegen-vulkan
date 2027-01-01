@@ -130,16 +130,18 @@ The timing controls preserve image ownership, synchronization waits, application
 
 ### Display images
 
-Each GPU has a separate allowance for each copy queue. **Auto** (0) uses the normal display image count. **+1** through **+6** request additional unreserved images on Vulkan output. For example, with four game images and three Direct reservations, **+1** requests eight display images and keeps the same three reservations. FGVK limits the request to eight images and the surface's supported count. More images may reduce acquisition waits, but can use more memory and increase latency. They cannot resolve a GPU fence delay.
+Type a **Total** of 2–8 display images for each copy queue. Clear the field for **Auto** (0 in the file). **Reserved** sets how many of that total are for Direct generation, from 0 to 6, with a default of 3. For example, 8 total and 3 reserved leaves 5 for everything else. Zero reserves none and uses copies for generated frames. Copy mode never reserves generated images.
 
-The queue selected at swapchain creation determines which value applies, including after a fallback. The game keeps its own image count. Native presentation and DMA-BUF are unaffected. **Copy from another GPU** and **Reset pacing to defaults** include these allowances.
+The game's own image count stays unchanged. The renderer respects the game and surface minimums, the surface maximum and an eight-image request limit. The driver may supply more. Reservations shrink if necessary to leave room for presentation. Real frames on the game's graphics queue use separate slots from the remaining capacity. More images consume memory and can increase latency.
 
-| Key | Default | Range | Applies to |
-| --- | ---: | --- | --- |
-| `pacing_extra_images_transfer` | 0 | 0–6 | Transfer copies |
-| `pacing_extra_images_compute` | 0 | 0–6 | Compute copies, including fallback from another queue |
-| `pacing_extra_images_graphics` | 0 | 0–6 | Graphics output or real frames placed on the game's graphics queue |
-| `pacing_extra_images_encode` | 0 | 0–6 | NVIDIA Encode copies on supported GPUs |
+The queue selected at swapchain creation determines the pair, including after a route fallback. Native presentation and DMA-BUF are unaffected. **Copy from another GPU** and **Reset pacing to defaults** include these counts.
+
+| Copy queue | Total | Reserved for generated frames |
+| --- | --- | --- |
+| Transfer | `pacing_display_images_transfer` | `pacing_generated_images_transfer` |
+| Compute | `pacing_display_images_compute` | `pacing_generated_images_compute` |
+| Graphics | `pacing_display_images_graphics` | `pacing_generated_images_graphics` |
+| Encode (supported NVIDIA GPUs) | `pacing_display_images_encode` | `pacing_generated_images_encode` |
 
 ### Fixed spacing
 

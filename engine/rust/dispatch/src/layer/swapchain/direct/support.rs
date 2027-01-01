@@ -12,6 +12,27 @@ use std::{mem, ptr, slice, time::Duration};
 
 mod mesa;
 
+/// One queue's requested lower swapchain and Direct budget. Zero total is Auto.
+#[derive(Clone, Copy)]
+pub(super) struct DisplayImages {
+    pub total: u32,
+    pub generated: u32,
+}
+
+impl DisplayImages {
+    fn count(self, requested: u32, minimum: u32, maximum: u32, uses: Uses) -> (u32, usize) {
+        let wanted = u32::from(uses.draws) * self.generated + u32::from(uses.places) * 3;
+        let own = requested.max(minimum);
+        let total = if self.total == 0 {
+            own.saturating_add(wanted)
+        } else {
+            self.total
+        };
+        let count = own.max(total.min(maximum).min(8));
+        (count, reservation_count(count, minimum, wanted))
+    }
+}
+
 /// The formats in which the application may view its images.
 ///
 /// # Safety
@@ -338,20 +359,23 @@ impl Queries {
         Some((minimum, maximum))
     }
 
-    pub(super) fn extra_images(
+    pub(super) fn worker_images(
         &self,
         lower: &vk::SwapchainCreateInfoKHR<'_>,
         modes: &[vk::PresentModeKHR],
-        extra: u8,
+        settings: DisplayImages,
     ) -> u32 {
-        if extra == 0 {
+        let base = lower.min_image_count;
+        if settings.total <= base {
             return 0;
         }
         let used = self
             .output_mode_override(lower)
             .unwrap_or(lower.present_mode);
         self.image_limits(lower, modes, used, lower.image_usage)
-            .map_or(0, |(_, max)| spare_count(lower.min_image_count, max, extra))
+            .map_or(0, |(min, max)| {
+                settings.count(base, min, max, Uses::default()).0 - base
+            })
     }
 
     /// Validate the complete lower request. The game still uses the original
@@ -363,6 +387,7 @@ impl Queries {
         used: vk::PresentModeKHR,
         uses: Uses,
         packed: bool,
+        settings: DisplayImages,
     ) -> Option<Ahead> {
         let count = app.min_image_count;
         let usage = if packed {
@@ -403,9 +428,14 @@ impl Queries {
             image_flags(app),
         )
         .ok()?;
-        let (count, slots) = direct_count(count, minimum, maximum, uses.count());
+        let (count, slots) = settings.count(count, minimum, maximum, uses);
+        let automatic = app
+            .min_image_count
+            .max(minimum)
+            .saturating_add(3 * uses.count());
         (slots != 0).then_some(Ahead {
             count,
+            extra: count.saturating_sub(automatic),
             usage,
             slots,
             uses,
@@ -507,28 +537,14 @@ fn image_limit(maximum: u32) -> u32 {
     }
 }
 
-fn spare_count(base: u32, maximum: u32, extra: u8) -> u32 {
-    u32::from(extra).min(maximum.min(8).saturating_sub(base))
-}
-
-/// How many images the display's swapchain gets, and how many of them are held
-/// ahead. Three frames can wait to be shown, and each needs one image for every
-/// use. Those are added to the ones of the game, as far as the surface allows.
-/// The limits are the strictest ones of all modes that can be selected later.
-fn direct_count(requested: u32, minimum: u32, maximum: u32, uses: u32) -> (u32, usize) {
-    let own = requested.max(minimum);
-    let count = own.max(own.saturating_add(3 * uses).min(maximum).min(8));
-    (count, reservation_count(count, minimum, uses))
-}
-
 /// The worker can hold one acquisition in addition to the producers.
 /// Use only the requested image count and the strictest mode minimum.
-fn reservation_count(count: u32, minimum: u32, uses: u32) -> usize {
+fn reservation_count(count: u32, minimum: u32, wanted: u32) -> usize {
     if count < 3 || minimum == 0 || count <= minimum {
         return 0;
     }
     // Keep room for the worker even with a mode that has a larger minimum.
-    (count - minimum).min(count - 2).min(3 * uses) as usize
+    (count - minimum).min(count - 2).min(wanted) as usize
 }
 
 fn first_fits(caps: &vk::SurfaceCapabilitiesKHR, count: u32, usage: Usage) -> bool {
@@ -628,6 +644,21 @@ mod tests {
 
     #[test]
     fn generated_frames_leave_images_for_the_worker_and_the_display() {
+        let direct_count = |requested, minimum, maximum, uses| {
+            DisplayImages {
+                total: 0,
+                generated: 3,
+            }
+            .count(
+                requested,
+                minimum,
+                maximum,
+                Uses {
+                    draws: true,
+                    places: uses == 2,
+                },
+            )
+        };
         assert_eq!(direct_count(3, 2, image_limit(0), 1), (6, 3));
         assert_eq!(direct_count(3, 3, image_limit(0), 1), (6, 3));
         assert_eq!(direct_count(4, 4, 8, 1), (7, 3));
@@ -659,17 +690,27 @@ mod tests {
     }
 
     #[test]
-    fn spare_display_images_only_use_the_remaining_capacity() {
-        let (base, slots) = direct_count(4, 3, 8, 1);
-        assert_eq!((base + spare_count(base, 8, 1), slots), (8, 3));
-        assert_eq!(spare_count(base, 7, 1), 0);
-        assert_eq!(spare_count(4, image_limit(0), 6), 4);
-        assert_eq!(spare_count(4, 6, 6), 2);
-        for base in 2..=8 {
-            for max in base..=10 {
-                for extra in 0..=6 {
-                    let added = spare_count(base, max, extra);
-                    assert_eq!(base + added, (base + u32::from(extra)).min(max).min(8));
+    fn total_includes_generated_reservations_and_leaves_room_for_the_worker() {
+        let direct = Uses {
+            draws: true,
+            places: false,
+        };
+        let manual = DisplayImages {
+            total: 8,
+            generated: 3,
+        };
+        assert_eq!(manual.count(4, 3, 8, direct), (8, 3));
+        assert_eq!(manual.count(4, 3, 8, Uses::default()), (8, 0));
+        assert_eq!(manual.count(4, 3, 5, direct), (5, 2));
+        for minimum in 1..=8 {
+            for base in minimum.max(2)..=8 {
+                for total in 2..=8 {
+                    for generated in 0..=6 {
+                        let requested = DisplayImages { total, generated };
+                        let (count, slots) = requested.count(base, minimum, image_limit(0), direct);
+                        assert_eq!(count, base.max(total));
+                        assert_eq!(slots as u32, generated.min(count - minimum.max(2)));
+                    }
                 }
             }
         }
@@ -691,8 +732,8 @@ mod tests {
             (8, 1, 3),
             (4, 0, 0),
         ] {
-            assert_eq!(reservation_count(images, minimum, 1), n);
-            let both = reservation_count(images, minimum, 2);
+            assert_eq!(reservation_count(images, minimum, 3), n);
+            let both = reservation_count(images, minimum, 6);
             assert!((n..=2 * n).contains(&both), "{images} {minimum} {both}");
         }
     }

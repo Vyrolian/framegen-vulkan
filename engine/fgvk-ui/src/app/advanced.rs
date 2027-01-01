@@ -216,8 +216,10 @@ impl App {
             self.report(result);
         }
         let mut tuning = options.tuning;
-        manual_pacing(ui, &mut tuning, encode, |ui, tuning| {
-            self.copy_settings(ui, settings, gpu, tuning);
+        ui.push_id(gpu, |ui| {
+            manual_pacing(ui, &mut tuning, encode, |ui, tuning| {
+                self.copy_settings(ui, settings, gpu, tuning);
+            });
         });
         if tuning != options.tuning {
             let result = self.config.set_tuning(gpu, tuning);

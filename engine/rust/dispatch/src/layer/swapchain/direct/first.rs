@@ -100,6 +100,8 @@ impl Screens {
 #[derive(Clone, Copy, Debug)]
 pub(in crate::layer::swapchain) struct Ahead {
     pub count: u32,
+    /// Images above the automatic request, eligible for a smaller retry.
+    pub extra: u32,
     pub usage: vk::ImageUsageFlags,
     pub slots: usize,
     pub uses: Uses,
@@ -241,9 +243,11 @@ pub(super) struct First {
     images: Vec<vk::Image>,
     signals: Vec<vk::Semaphore>,
     reservations: Vec<Reservation>,
+    /// The first slots belong exclusively to generated frames.
+    generated: usize,
     /// Times the copies of real frames.
     gpu: Option<gpu::Placed>,
-    /// Claims so far. The next one starts at the image that was held longest.
+    /// Generated claims so far. Real placements rotate separately.
     claims: AtomicU64,
     /// Real frames copied on the application's queue.
     placed: AtomicU64,
@@ -277,8 +281,9 @@ impl First {
     ) -> Result<Arc<Self>> {
         let device = &factory.device;
         let slots = factory.first_slots;
+        let generated = factory.generated_slots();
         let (mut commands, mut gpu) = (Vec::new(), None);
-        if factory.uses.places {
+        if factory.uses.places && slots > generated {
             // SAFETY: a live device. The storage keeps the pools.
             unsafe {
                 let pool = storage.handles.commands(
@@ -290,7 +295,7 @@ impl First {
                 commands = device.allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
                         .command_pool(pool)
-                        .command_buffer_count(slots as u32),
+                        .command_buffer_count((slots - generated) as u32),
                 )?;
                 for command in &commands {
                     (factory.set_data)(device.handle(), command.as_raw() as *mut _).result()?;
@@ -303,19 +308,20 @@ impl First {
         }
         let mut commands = commands.into_iter();
         let mut reservations = Vec::with_capacity(slots);
-        for _ in 0..slots {
+        for slot in 0..slots {
             // SAFETY: storage retains all handles even on partial allocation.
             let objects = unsafe {
                 storage.handles.semaphore(device).and_then(|acquired| {
                     let writable = storage.handles.fence(device)?;
                     let drained = storage.handles.fence(device)?;
-                    let real = match commands.next() {
-                        Some(command) => Some(Real {
-                            command,
+                    let real = if slot < generated {
+                        None
+                    } else {
+                        Some(Real {
+                            command: commands.next().ok_or(FAILED)?,
                             written: storage.handles.timeline(device)?,
                             value: AtomicU64::default(),
-                        }),
-                        None => None,
+                        })
                     };
                     Ok(Reservation {
                         acquired,
@@ -339,6 +345,7 @@ impl First {
             images: storage.targets.iter().map(|t| t.image).collect(),
             signals: storage.targets.iter().map(|t| t.copied).collect(),
             reservations,
+            generated,
             gpu,
             claims: AtomicU64::default(),
             placed: AtomicU64::default(),
@@ -400,21 +407,31 @@ impl First {
     /// was filled the longest ago. The packet carries this exact slot, even if
     /// the generator changes or a subsequent source is skipped.
     pub(super) fn claim(&self, owner: &Factory) -> Result<Option<Claim>> {
+        let claim = self.claim_from(owner, 0..self.generated, &self.claims)?;
+        if claim.is_some() {
+            self.claims.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(claim)
+    }
+
+    fn claim_from(
+        &self,
+        owner: &Factory,
+        slots: std::ops::Range<usize>,
+        cursor: &AtomicU64,
+    ) -> Result<Option<Claim>> {
         if owner.health.lost() {
             return Err(Status::ERROR_DEVICE_LOST);
         }
-        if self.ends() {
+        if self.ends() || slots.is_empty() {
             return Ok(None);
         }
-        let count = self.capacity();
-        let oldest = (self.claims.load(Ordering::Relaxed) % count as u64) as usize;
-        for slot in (oldest..count).chain(0..oldest) {
+        for slot in claim_order(slots, cursor.load(Ordering::Relaxed)) {
             let reservation = &self.reservations[slot];
             let Ok(mut ledger) = reservation.ledger.try_lock() else {
                 continue;
             };
             if let Some(index) = ledger.take(|| reservation.poll(owner))? {
-                self.claims.fetch_add(1, Ordering::Relaxed);
                 return self.claimed(slot, index).map(Some);
             }
         }
@@ -433,7 +450,8 @@ impl First {
         source: (vk::Image, vk::Extent2D),
         after: Point,
     ) -> Result<Option<(Written, Point)>> {
-        let Some(claim) = self.claim(owner)? else {
+        let Some(claim) = self.claim_from(owner, self.generated..self.capacity(), &self.placed)?
+        else {
             return Ok(None);
         };
         let Claim { slot, output } = claim;
@@ -1000,8 +1018,25 @@ impl Direct {
     }
 }
 
+fn claim_order(slots: std::ops::Range<usize>, cursor: u64) -> impl Iterator<Item = usize> {
+    let oldest = slots.start + (cursor % slots.len().max(1) as u64) as usize;
+    (oldest..slots.end).chain(slots.start..oldest)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn real_claims_never_wrap_into_generated_reservations() {
+        for cursor in 0..12 {
+            let generated = super::claim_order(0..3, cursor).collect::<Vec<_>>();
+            let real = super::claim_order(3..5, cursor).collect::<Vec<_>>();
+            assert_eq!(generated.len(), 3);
+            assert!(generated.iter().all(|&slot| slot < 3));
+            assert_eq!(real, if cursor % 2 == 0 { [3, 4] } else { [4, 3] });
+            assert_eq!(super::claim_order(3..3, cursor).next(), None);
+        }
+    }
+
     use super::*;
 
     #[test]

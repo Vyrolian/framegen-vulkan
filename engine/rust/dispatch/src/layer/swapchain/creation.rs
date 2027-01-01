@@ -30,7 +30,7 @@ fn creation_error(error: Status) -> Status {
 /// One try at the lower swapchain. A rejected route is not tried again.
 struct Attempt {
     allow: Allow,
-    /// Retry this route once without optional, unreserved images.
+    /// Retry this route once without a larger manual image request.
     retry_base: bool,
     timed: bool,
     /// Images for drawing directly, on top of the application's count.
@@ -75,7 +75,7 @@ impl Attempt {
         self.old = vk::SwapchainKHR::null();
         self.retry_base = true;
         log!(
-            "framegen-vulkan: extra display images rejected ({error:?}), retrying automatic count"
+            "framegen-vulkan: display image request rejected ({error:?}), retrying automatic count"
         );
         true
     }
@@ -307,38 +307,34 @@ pub(super) unsafe extern "system" fn create(
                         return creation_error(error);
                     }
                 }
-                let mut first = match (&prepared, &factory) {
+                let retry_base = std::mem::take(&mut attempt.retry_base);
+                let first = match (&prepared, &factory) {
                     (Ok(Some((_, modes))), Some(factory)) if attempt.first => {
-                        factory.first_request(state, app, modes, attempt.packed)
+                        factory.first_request(state, app, modes, attempt.packed, retry_base)
                     }
                     _ => None,
                 };
                 let mut adjusted = attempt.request(state, app, factory.as_deref());
                 let stock = (adjusted.min_image_count, adjusted.image_usage);
-                if let Some(ahead) = first {
+                let extra = if let Some(ahead) = first {
                     adjusted.min_image_count = ahead.count;
                     adjusted.image_usage = ahead.usage;
-                }
-                // A route change can select a different queue and allowance.
-                // Keep the reservation count from the original plan.
-                let extra = match (&prepared, &factory, std::mem::take(&mut attempt.retry_base)) {
-                    (Ok(Some((_, modes))), Some(factory), false) => factory.extra_images(
-                        &adjusted,
-                        modes,
-                        first.is_some_and(|ahead| ahead.uses.places),
-                    ),
-                    _ => 0,
-                };
-                if extra != 0 {
+                    ahead.extra
+                } else if let (Ok(Some((_, modes))), Some(factory), false) =
+                    (&prepared, &factory, retry_base)
+                {
+                    let extra = factory.worker_images(&adjusted, modes);
                     adjusted.min_image_count += extra;
-                    if let Some(ahead) = &mut first {
-                        ahead.count = adjusted.min_image_count;
+                    if extra != 0 {
+                        log!(
+                            "framegen-vulkan: display images requested={} generated_reserved=0",
+                            adjusted.min_image_count
+                        );
                     }
-                    log!(
-                        "framegen-vulkan: extra display images={extra} requested={}",
-                        adjusted.min_image_count
-                    );
-                }
+                    extra
+                } else {
+                    0
+                };
                 let stage = factory
                     .as_ref()
                     .filter(|_| attempt.timed)

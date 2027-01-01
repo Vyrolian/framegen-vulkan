@@ -7,10 +7,10 @@ use egui::Ui;
 
 fn description(rule: Rule) -> (&'static str, &'static str) {
     match rule {
-        ExtraTransfer => ("Transfer", "Extra display images when a dedicated transfer queue copies frames."),
-        ExtraCompute => ("Compute", "Extra display images for compute copies, including fallback from another queue."),
-        ExtraGraphics => ("Graphics", "Applies to graphics output and to real frames copied on the game's graphics queue."),
-        ExtraEncode => ("Encode", "Extra display images when NVIDIA's encode queue copies frames."),
+        TotalTransfer | ReservedTransfer => ("Transfer", "Copies on a dedicated transfer queue."),
+        TotalCompute | ReservedCompute => ("Compute", "Compute copies, including fallback from another queue."),
+        TotalGraphics | ReservedGraphics => ("Graphics", "Graphics output or real frames copied on the game's graphics queue. Only Direct generation uses the reserved count."),
+        TotalEncode | ReservedEncode => ("Encode", "Copies on NVIDIA's encode queue."),
         IntervalSource => ("Frame interval source", "G1 uses GPU timestamps from the first generated frame. Real uses GPU timestamps from the source copy before generation. Both work at fixed 2×–5×, including FIFO. The worker supplies timing if GPU timestamps are unavailable."),
         HitchFilter => ("Outlier threshold", "At 2×, a 12 ms median keeps samples up to 24 ms. Longer samples are excluded from the average. Frame intervals and present times are filtered separately. Off includes all samples."),
         Smooth => ("Early frame smoothing", "Hold early frames to absorb small timing changes. Off uses even spacing across the available time."),
@@ -74,8 +74,9 @@ fn label(rule: Rule, n: u8) -> String {
         return "Off".into();
     }
     match rule {
-        ExtraTransfer | ExtraCompute | ExtraGraphics | ExtraEncode if n == 0 => "Auto".into(),
-        ExtraTransfer | ExtraCompute | ExtraGraphics | ExtraEncode => format!("+{n}"),
+        TotalTransfer | TotalCompute | TotalGraphics | TotalEncode if n == 0 => "Auto".into(),
+        TotalTransfer | TotalCompute | TotalGraphics | TotalEncode | ReservedTransfer
+        | ReservedCompute | ReservedGraphics | ReservedEncode => n.to_string(),
         IntervalSource => ["G1", "Real"][usize::from(n)].into(),
         Multiplier if n == 0 => "Auto".into(),
         Multiplier => format!("{}×", n + 1),
@@ -232,7 +233,16 @@ const FIXED: &str = "Fixed spacing";
 const WAITS: &str = "Game waits";
 const SIMULATION: &str = "Target FPS · simulation";
 const IMAGES: &str = "Display images";
-const QUEUES: &[Rule] = &[ExtraTransfer, ExtraCompute, ExtraGraphics, ExtraEncode];
+const QUEUES: &[Rule] = &[
+    TotalTransfer,
+    ReservedTransfer,
+    TotalCompute,
+    ReservedCompute,
+    TotalGraphics,
+    ReservedGraphics,
+    TotalEncode,
+    ReservedEncode,
+];
 const GROUPS: &[(&str, &[Rule])] = &[
     (
         FIXED,
@@ -335,8 +345,8 @@ fn group(ui: &mut Ui, t: &mut Tuning, title: &str, members: &[Rule], initially_o
     };
     header(title, changed(members) + extra, initially_open).show(ui, |ui| {
         if title == IMAGES {
-            super::hint(ui, "Extra images for the active copy queue, up to 8 total. Auto keeps the usual count. Game images and Direct reservations stay the same.");
-            super::hint(ui, "More images can reduce waits but use memory and may add latency. Requires Vulkan output.");
+            display_images(ui, &mut t.rules, members);
+            return;
         }
         if title == FIXED {
             fixed(ui, t);
@@ -364,8 +374,92 @@ fn image_rules(encode: bool) -> &'static [Rule] {
     if encode {
         QUEUES
     } else {
-        &QUEUES[..3]
+        &QUEUES[..6]
     }
+}
+
+fn image_input(ui: &mut Ui, rules: &mut Rules, rule: Rule) {
+    let (key, _, max, default) = rule.spec();
+    let total = rule.display_total();
+    let mut value = rules[rule];
+    let id = ui.make_persistent_id(key);
+    let mut text = ui
+        .data_mut(|d| d.remove_temp::<String>(id))
+        .unwrap_or_else(|| {
+            if total && value == 0 {
+                String::new()
+            } else {
+                value.to_string()
+            }
+        });
+    let mut edit = egui::TextEdit::singleline(&mut text)
+        .id(id)
+        .desired_width(42.)
+        .hint_text(if total { "Auto" } else { "3" })
+        .show(ui);
+    if edit.response.gained_focus() {
+        edit.state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::select_all_str(&text)));
+        edit.state.store(ui.ctx(), id);
+    }
+    let parsed = if text.is_empty() {
+        Some(default)
+    } else {
+        text.parse::<u8>()
+            .ok()
+            .filter(|&n| n <= max && (!total || n >= 2))
+    };
+    if edit.response.changed() {
+        if let Some(n) = parsed {
+            value = n;
+        }
+    }
+    if edit.response.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text));
+        if parsed.is_none() {
+            ui.painter().rect_stroke(
+                edit.response.rect,
+                3.,
+                egui::Stroke::new(1., ui.visuals().error_fg_color),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    edit.response.response.on_hover_text(if total {
+        "Requested display images, including reserved ones. Clear for Auto. The game and driver can require more."
+    } else {
+        "Images set aside for the first generated frame of each batch. Zero uses copies. Clear to restore 3."
+    });
+    reset(ui, &mut value, default);
+    rules.set(rule, value);
+}
+
+fn display_images(ui: &mut Ui, rules: &mut Rules, members: &[Rule]) {
+    super::hint(
+        ui,
+        "Type a total of 2–8, or clear it for Auto. Reserved images are included in the total.",
+    );
+    super::hint(
+        ui,
+        "Reserve 0–6 for generated frames. Direct uses 3 by default. The driver may allow fewer.",
+    );
+    egui::Grid::new("display-image-counts")
+        .spacing([8., 4.])
+        .show(ui, |ui| {
+            ui.strong("Copy queue");
+            ui.strong("Total");
+            ui.strong("Reserved");
+            ui.end_row();
+            for pair in members.chunks_exact(2) {
+                let (name, help) = description(pair[0]);
+                ui.label(name).on_hover_text(help);
+                for &rule in pair {
+                    ui.horizontal(|ui| image_input(ui, rules, rule));
+                }
+                ui.end_row();
+            }
+        });
 }
 
 pub(super) fn controls(ui: &mut Ui, t: &mut Tuning, encode: bool) {
@@ -446,24 +540,79 @@ mod tests {
 
     #[test]
     fn image_settings_are_independent_and_encode_requires_support() {
-        assert_eq!(
-            image_rules(false),
-            &[ExtraTransfer, ExtraCompute, ExtraGraphics]
-        );
-        assert_eq!(image_rules(true).last(), Some(&ExtraEncode));
+        assert_eq!(image_rules(false), &QUEUES[..6]);
+        assert_eq!(&image_rules(true)[6..], &[TotalEncode, ReservedEncode]);
         let tuning = Tuning::read(
             |_| None,
             |key| match key {
-                "pacing_extra_images_transfer" => Some(1),
-                "pacing_extra_images_compute" => Some(2),
-                "pacing_extra_images_graphics" => Some(3),
-                "pacing_extra_images_encode" => Some(4),
+                "pacing_display_images_transfer" => Some(5),
+                "pacing_display_images_compute" => Some(6),
+                "pacing_display_images_graphics" => Some(7),
+                "pacing_display_images_encode" => Some(8),
+                "pacing_generated_images_transfer" => Some(0),
+                "pacing_generated_images_compute" => Some(1),
+                "pacing_generated_images_graphics" => Some(2),
+                "pacing_generated_images_encode" => Some(3),
                 _ => None,
             },
         );
-        for (i, &rule) in QUEUES.iter().enumerate() {
-            assert_eq!(label(rule, Rules::DEFAULT[rule]), "Auto");
-            assert_eq!(label(rule, tuning.rules[rule]), format!("+{}", i + 1));
+        for (i, pair) in QUEUES.chunks_exact(2).enumerate() {
+            assert_eq!(label(pair[0], Rules::DEFAULT[pair[0]]), "Auto");
+            assert_eq!(Rules::DEFAULT[pair[1]], 3);
+            assert_eq!(tuning.rules[pair[0]], 5 + i as u8);
+            assert_eq!(tuning.rules[pair[1]], i as u8);
+        }
+        let invalid = Tuning::read(|_| None, |_| Some(1));
+        assert_eq!(invalid.rules[TotalCompute], 0);
+    }
+
+    #[test]
+    fn typing_a_total_and_a_reservation_changes_only_one_queue() {
+        let ctx = egui::Context::default();
+        let mut rules = Rules::DEFAULT;
+        let mut draw = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.horizontal(|ui| image_input(ui, &mut rules, TotalCompute));
+                    ui.horizontal(|ui| image_input(ui, &mut rules, ReservedCompute));
+                },
+            );
+            out.textures_delta.clear();
+            (out.shapes, rules)
+        };
+        for (shown, typed, total, reserved) in
+            [("Auto", "8", 8, 3), ("3", "2", 8, 2), ("2", "9", 8, 2)]
+        {
+            let pos = draw(vec![])
+                .0
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == shown => {
+                        Some(t.galley.rect.center() + t.pos.to_vec2())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            draw(vec![
+                egui::Event::PointerMoved(pos),
+                button(true),
+                button(false),
+            ]);
+            let (_, result) = draw(vec![egui::Event::Text(typed.into())]);
+            let mut expected = Rules::DEFAULT;
+            expected.set(TotalCompute, total);
+            expected.set(ReservedCompute, reserved);
+            assert_eq!(result, expected);
         }
     }
 
@@ -544,6 +693,7 @@ mod tests {
             assert!(position("Recovery limit") > output);
             for name in Rule::ALL
                 .iter()
+                .filter(|&&r| !QUEUES.contains(&r) || r.display_total())
                 .map(|&r| description(r).0)
                 .chain(fixed)
                 .chain(simulation)
