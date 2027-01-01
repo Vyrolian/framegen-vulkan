@@ -617,6 +617,22 @@ fn panel(session: &str, recent: &str) -> Vec<Row> {
 }
 
 #[test]
+fn submission_stats_are_optional_and_match_the_context() {
+    let rows = panel(
+        &format!("{STATS}\nfgvk-live-submit version=1 context=17 session unreliable=1 midpoint=12,123,456 multi=-"),
+        &format!("{RECENT}\nfgvk-live-submit version=1 context=18 recent unreliable=0 midpoint=22,222,333 multi=-"),
+    );
+    let [_, Row::Table(table)] = rows.as_slice() else {
+        panic!()
+    };
+    let find = |label: &str| table.iter().find(|r| r.label == label).unwrap();
+    assert_eq!(find("Display timing").session, "Partial");
+    let row = find("Submission midpoint error — median");
+    assert_eq!(row.session, "12 µs");
+    assert_eq!(row.recent, "—");
+}
+
+#[test]
 fn stats_match_the_session_and_recent_readings() {
     let rows = panel(STATS, RECENT);
     let [Row::Text(mode), Row::Table(table)] = rows.as_slice() else {

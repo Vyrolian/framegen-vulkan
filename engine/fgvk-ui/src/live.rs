@@ -4,7 +4,7 @@
 mod parse;
 mod stats;
 pub use stats::Reading;
-pub(crate) use stats::{table, Period};
+pub(crate) use stats::{table, Period, Submission};
 #[cfg(test)]
 mod tests;
 
@@ -196,6 +196,7 @@ impl Follower {
     fn decode(snapshot: &str) -> Option<(bool, View)> {
         let mut readings = Readings::default();
         let mut periods = [None, None];
+        let mut submissions = [None, None];
         let mut invalid = false;
         let mut simulation = Latency::default();
         let mut application = Latency::default();
@@ -207,6 +208,8 @@ impl Follower {
                 } else {
                     invalid = true;
                 }
+            } else if let Some((index, context, data)) = stats::submission(line) {
+                submissions[index] = Some((context, data));
             } else if let Some(record) = parse_line(line) {
                 readings.apply(record);
             } else if let Some(values) =
@@ -219,6 +222,13 @@ impl Follower {
                 application = parse_latency(values).unwrap_or_default();
             } else if line == "fgvk-live-idle" {
                 idle = true;
+            }
+        }
+        for (period, extra) in periods.iter_mut().zip(submissions) {
+            if let (Some(p), Some((context, data))) = (period, extra) {
+                if p.context == context {
+                    p.submission = data;
+                }
             }
         }
         if let [Some(session), Some(recent)] = periods {

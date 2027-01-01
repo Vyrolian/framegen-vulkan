@@ -12,9 +12,17 @@ pub struct Reading {
 
 type Percentiles = Option<[u64; 3]>;
 
+#[derive(Default)]
+pub(crate) struct Submission {
+    pub unreliable: bool,
+    pub midpoint: Percentiles,
+    pub multi: Percentiles,
+}
+
 /// What the table shows for one period.
 #[derive(Default)]
 pub(crate) struct Period {
+    pub submission: Submission,
     pub context: u64,
     pub game: Option<f64>,
     pub shown: Option<f64>,
@@ -61,6 +69,7 @@ pub(super) fn parse(line: &str) -> Option<(usize, Period)> {
     };
     let mut field = |key: &str| it.next()?.strip_prefix(key);
     let period = Period {
+        submission: Submission::default(),
         context,
         game: number(field("game=")?, 1e9)?,
         shown: number(field("shown=")?, 1e9)?,
@@ -80,6 +89,34 @@ pub(super) fn parse(line: &str) -> Option<(usize, Period)> {
         multi: triple(field("multi=")?)?,
     };
     it.next().is_none().then_some((index, period))
+}
+
+pub(super) fn submission(line: &str) -> Option<(usize, u64, Submission)> {
+    let mut fields = line
+        .strip_prefix("fgvk-live-submit version=1 ")?
+        .split_ascii_whitespace();
+    let context = fields.next()?.strip_prefix("context=")?.parse().ok()?;
+    let index = match fields.next()? {
+        "session" => 0,
+        "recent" => 1,
+        _ => return None,
+    };
+    let unreliable = match fields.next()? {
+        "unreliable=1" => true,
+        "unreliable=0" => false,
+        _ => return None,
+    };
+    let midpoint = triple(fields.next()?.strip_prefix("midpoint=")?)?;
+    let multi = triple(fields.next()?.strip_prefix("multi=")?)?;
+    fields.next().is_none().then_some((
+        index,
+        context,
+        Submission {
+            unreliable,
+            midpoint,
+            multi,
+        },
+    ))
 }
 
 fn value<T>(x: Option<T>, fmt: impl FnOnce(T) -> String) -> String {
@@ -118,6 +155,23 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
     if session.shown.is_none() || recent.shown.is_none() && recent.output.is_some() {
         add("Submitted FPS",periods.map(|p|fps(p.output)),"Output present calls per second. Display feedback is unavailable for part of this period.",false,false);
     }
+    if periods.iter().any(|p| p.submission.unreliable) {
+        let quality = |p: &Period| {
+            if !p.submission.unreliable {
+                "—"
+            } else if [p.midpoint, p.multi, p.gap, p.simulation, p.application]
+                .iter()
+                .any(Option::is_some)
+            {
+                "Partial"
+            } else {
+                "Unreliable"
+            }
+            .to_owned()
+        };
+        add("Display timing", periods.map(quality),
+            "The compositor gave early, repeated or reversed display times. Partial means only reliable stretches contribute to display timing. FPS and loss counts still use compositor feedback.", true, true);
+    }
     let micros = |x: u64| format!("{x} µs");
     let millis = |x: u64| format!("{:.2} ms", x as f64 / 1000.);
     let latency = |x: u64| format!("{:.1} ms", x as f64 / 1000.);
@@ -133,10 +187,25 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
             );
         }
     };
-    if session.midpoint.is_some() || session.multi.is_none() {
+    if periods.iter().any(|p| p.submission.midpoint.is_some()) {
+        series("Submission midpoint error", periods.map(|p|p.submission.midpoint), micros,
+            "How far the generated present call was from halfway between the two real present calls. This measures FGVK scheduling before display.");
+    }
+    if periods.iter().any(|p| p.submission.multi.is_some()) {
+        series(
+            "Submission spacing error",
+            periods.map(|p| p.submission.multi),
+            micros,
+            "Distance from evenly spaced present calls between real frames, before display.",
+        );
+    }
+    if session.midpoint.is_some()
+        || recent.midpoint.is_some()
+        || session.multi.is_none() && session.submission.multi.is_none()
+    {
         series("Midpoint error",periods.map(|p|p.midpoint),micros,"Absolute distance of a generated frame from halfway between its two displayed real neighbours.");
     }
-    if session.multi.is_some() {
+    if session.multi.is_some() || recent.multi.is_some() {
         series("Generated spacing error",periods.map(|p|p.multi),micros,"With multiple generated frames between displayed real frames, distance from each evenly spaced position.");
     }
     series(

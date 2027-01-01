@@ -22,6 +22,8 @@ const MODES: [&str; 4] = ["immediate", "mailbox", "fifo", "fifo_relaxed"];
 pub enum Timing {
     Midpoint,
     Spacing,
+    SubmitMidpoint,
+    SubmitSpacing,
     GapChange,
     Simulation,
     Application,
@@ -50,6 +52,7 @@ pub struct Log {
 
 #[derive(Clone, Copy, Default)]
 struct Modes {
+    unreliable: bool,
     generated: bool,
     skipped: Option<u64>,
     game: u64,
@@ -267,11 +270,15 @@ impl Raw {
             }
         }
         let mut outputs: Vec<_> = self.outputs.into_iter().collect();
+        outputs.retain(|(_, output)| output.started != 0);
         outputs.sort_unstable_by_key(|&(key, _)| key);
-        for swapchain in outputs.chunk_by(|a, b| a.0 .0 == b.0 .0) {
+        for swapchain in outputs.chunk_by_mut(|a, b| a.0 .0 == b.0 .0) {
+            check_display_times(swapchain);
             let mut screen = Screen::default();
-            for &((context, ordinal), output) in swapchain {
+            let mut submitted = Screen::default();
+            for &((context, ordinal), output) in swapchain.iter() {
                 log.outputs.push((output.started, output.modes));
+                submitted.next(&mut log, ordinal, output.modes, Some(output.started), true);
                 if output.scheduled != 0 {
                     let late = output.started.saturating_sub(output.scheduled);
                     log.add(Timing::Late, output.started, late);
@@ -289,14 +296,23 @@ impl Raw {
                     continue;
                 }
                 let generated = output.modes.generated;
-                screen.broken |= output.modes.skipped.is_some_and(|n| n > 0);
-                screen.next(&mut log, ordinal, generated, answer.map(|(at, ..)| at));
+                if output.modes.unreliable {
+                    screen = Screen::default();
+                } else {
+                    screen.next(
+                        &mut log,
+                        ordinal,
+                        output.modes,
+                        answer.map(|(at, ..)| at),
+                        false,
+                    );
+                }
                 let Some((at, _, flags)) = answer else {
                     log.lost.push(output.started);
                     continue;
                 };
                 log.shown.push((at, flags));
-                if output.entered == 0 || at <= output.entered {
+                if output.modes.unreliable || output.entered == 0 || at <= output.entered {
                     continue;
                 }
                 let simulation = starts
@@ -318,6 +334,41 @@ impl Raw {
     }
 }
 
+// A timestamp before the present call, or two indistinguishable successive
+// presentations, makes the whole run suspect. Dropping only the impossible
+// points would bias the remaining distribution. Keep good runs across a
+// switch of present mode, VSync or scanout in the same capture.
+fn check_display_times(chain: &mut [((u64, u64), Output)]) {
+    let mut start = 0;
+    let mut previous = None;
+    let mut mode = None;
+    let mut bad = false;
+    for i in 0..chain.len() {
+        let output = chain[i].1;
+        let Some(Some((at, MONOTONIC, flags))) = output.answer else {
+            continue;
+        };
+        let next = (output.modes.output, flags & (VSYNC | ZERO_COPY));
+        if mode.replace(next).is_some_and(|last| last != next) {
+            if bad {
+                for (_, output) in &mut chain[start..i] {
+                    output.modes.unreliable = true;
+                }
+            }
+            start = i;
+            previous = None;
+            bad = false;
+        }
+        bad |= at < output.started || previous.is_some_and(|last| at <= last);
+        previous = Some(at);
+    }
+    if bad {
+        for (_, output) in &mut chain[start..] {
+            output.modes.unreliable = true;
+        }
+    }
+}
+
 /// The frames of one swapchain in the order in which they were sent, as in the live statistics.
 #[derive(Default)]
 struct Screen {
@@ -330,22 +381,37 @@ struct Screen {
 }
 
 impl Screen {
-    fn next(&mut self, log: &mut Log, ordinal: u64, generated: bool, shown: Option<u64>) {
-        if self.ordinal.is_some_and(|last| last + 1 != ordinal) {
+    fn next(
+        &mut self,
+        log: &mut Log,
+        ordinal: u64,
+        modes: Modes,
+        shown: Option<u64>,
+        submitted: bool,
+    ) {
+        if self
+            .ordinal
+            .is_some_and(|last| last.checked_add(1) != Some(ordinal))
+        {
             *self = Self::default();
         }
         self.ordinal = Some(ordinal);
+        self.broken |= modes.skipped.is_some_and(|n| n > 0);
         let Some(at) = shown else {
             // A lost output breaks a midpoint, but not the gap between two displayed real frames.
             self.generated.clear();
             self.broken = true;
             return;
         };
-        if let Some(gap) = self.last.and_then(|last| at.checked_sub(last)) {
+        if let Some(gap) = self
+            .last
+            .filter(|_| !submitted)
+            .and_then(|last| at.checked_sub(last))
+        {
             log.add(Timing::ShownGap, at, gap);
         }
         self.last = Some(at);
-        if generated {
+        if modes.generated {
             self.generated.push(at);
             return;
         }
@@ -354,7 +420,7 @@ impl Screen {
                 .checked_sub(left)
                 .filter(|&gap| gap != 0)
                 .inspect(|&gap| {
-                    if let Some(previous) = self.gap {
+                    if let Some(previous) = self.gap.filter(|_| !submitted) {
                         log.add(Timing::GapChange, at, gap.abs_diff(previous));
                     }
                     let mut previous = left;
@@ -365,10 +431,11 @@ impl Screen {
                     });
                     if ordered && !self.broken {
                         let steps = self.generated.len() as u64 + 1;
-                        let kind = if steps == 2 {
-                            Timing::Midpoint
-                        } else {
-                            Timing::Spacing
+                        let kind = match (submitted, steps) {
+                            (true, 2) => Timing::SubmitMidpoint,
+                            (true, _) => Timing::SubmitSpacing,
+                            (false, 2) => Timing::Midpoint,
+                            (false, _) => Timing::Spacing,
                         };
                         for (index, &t) in self.generated.iter().enumerate() {
                             let target = gap * (index as u64 + 1) / steps;
@@ -410,6 +477,10 @@ fn rate(times: impl ExactSizeIterator<Item = u64> + DoubleEndedIterator) -> Opti
 pub type Point = Option<[f32; 2]>;
 
 impl Log {
+    pub fn has_displayed(&self) -> bool {
+        !self.shown.is_empty()
+    }
+
     fn add(&mut self, kind: Timing, at: u64, ns: u64) {
         self.timings[kind as usize].push((at, ns));
     }
@@ -503,6 +574,11 @@ impl Log {
         };
         let spread = |kind| Some(self.spread(kind, period)?.map(|ns| (ns + 500) / 1000));
         Period {
+            submission: live::Submission {
+                unreliable: outputs.iter().any(|(_, m)| m.unreliable),
+                midpoint: spread(Timing::SubmitMidpoint),
+                multi: spread(Timing::SubmitSpacing),
+            },
             context: 0,
             game: rate(game.iter().copied()),
             shown: rate(shown.iter().map(|&(at, _)| at)),
@@ -795,6 +871,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn impossible_feedback_marks_only_that_mode_and_keeps_submission_times() {
+        let mut text = String::new();
+        for (i, (flags, sent, shown)) in [
+            (15, 1, 3),
+            (15, 6, 8),
+            (15, 11, 13),
+            (6, 16, 20),
+            (6, 21, 20),
+            (6, 26, 29),
+            (6, 31, 35),
+            (6, 36, 41),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tag = format!(
+                "{HEADER}context=1 source={} ordinal={} generated={}",
+                i + 1,
+                i + 1,
+                i % 2
+            );
+            let _ = writeln!(
+                text,
+                "{tag} event=output entered_ns=1 started_ns={} feedback=1",
+                sent * MS
+            );
+            let _ = writeln!(
+                text,
+                "{tag} event=presented clock_id=1 presented_ns={} flags={flags}",
+                shown * MS
+            );
+        }
+        let log = log(&text);
+        let full = 0..log.length;
+        assert_eq!(log.timing(Timing::Midpoint, &full).len(), 1);
+        assert_eq!(log.timing(Timing::SubmitMidpoint, &full).len(), 3);
+        assert_eq!(log.shown.len(), 8);
+        assert!(log.lost.is_empty());
+        let bad = log.period(&(15 * MS..log.length));
+        assert!(bad.submission.unreliable);
+        assert_eq!(bad.submission.midpoint, Some([0; 3]));
+        assert_eq!(bad.midpoint, None);
+        assert_eq!(bad.application, None);
+        assert!(!log.period(&(0..14 * MS)).submission.unreliable);
+        let bad_part = 15 * MS..log.length;
+        let rows = log.table([Some(&full), Some(&bad_part)]);
+        let quality = rows.iter().find(|r| r.label == "Display timing").unwrap();
+        assert_eq!(quality.session, "Partial");
+        assert_eq!(quality.recent, "Unreliable");
+    }
+
+    #[test]
     fn partial_groups_are_neither_midpoints_nor_thirds() {
         let mut text = String::new();
         for (i, (source, generated, at, skipped)) in [
@@ -828,6 +956,8 @@ pub(crate) mod tests {
         let log = log(&text);
         let full = 0..log.length;
         assert_eq!(log.timing(Timing::Midpoint, &full).len(), 1);
+        assert_eq!(log.timing(Timing::SubmitMidpoint, &full).len(), 1);
+        assert!(!log.has(Timing::SubmitSpacing));
         assert!(!log.has(Timing::Spacing));
         assert_eq!(log.timing(Timing::GapChange, &full).len(), 2);
         assert_eq!(log.period(&full).skipped, Some(3));

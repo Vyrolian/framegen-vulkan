@@ -82,6 +82,10 @@ The device holds an exclusive file lock from its first successful swapchain crea
 
 ## Live readings
 
+The optional pair of `fgvk-live-submit version=1` lines follows the two statistics lines. Each carries the same context and period, an `unreliable` bit and `midpoint` and `multi` percentiles in microseconds. Submission spacing uses present call start times in ordinal order independently of presentation feedback. Incomplete groups are excluded. This measurement survives a compositor discard because the present call happened.
+
+The writer marks a period unreliable when a display time predates its request on the compositor clock, or display times fail to increase in request order. The affected column omits display midpoint, spacing, real gap change and both latency distributions. The recent column recovers when the evidence leaves its five-second window. The log analyzer checks monotonic display times against present start and presentation order, excluding display timing for each affected stretch of constant output mode, VSync and zero-copy flags within a swapchain. Other stretches remain measurable. Both paths retain displayed and lost counts, average FPS, feedback flags, GPU copy timing and submission statistics. Neither changes the pacing policy.
+
 For managed swapchains, **Game** shows the application's requested mode. **Real** and **Generated** show the output mode used for pacing, including a [Mesa override](swapchain.md#mesa-present-mode-overrides) when detected. The layer infers that mode from the driver, setting and surface support. Presentation feedback alone cannot establish which mode the driver used. For example, `application_mode=1 output_mode=2` in a pacing log means the game requested MAILBOX and the worker used FIFO. Older logs lack these fields.
 
 The renderer resolves live capture at instance creation. An explicit `FGVK_LIVE_READINGS=0` or `1` takes priority over the selected profile’s `live_readings` flag. For older configurations the launcher marks its own `FGVK_LIVE_READINGS=1` with `FGVK_LIVE_READINGS_DEFAULT=1`, so it applies only when the profile omits the flag. Live capture is independent of saved pacing logs.

@@ -560,6 +560,11 @@ impl Readings {
             } => {
                 if let Some(latency) = self.latencies.iter_mut().find(|l| l.context == tag.context)
                 {
+                    // Both values use the compositor's clock. An image cannot
+                    // have appeared before we even requested its feedback.
+                    if at < request.clock {
+                        latency.stats.unreliable(now);
+                    }
                     latency.stats.feedback(now, request.id, Some((at, flags)));
                     latency.presented(tag, request, at, now);
                 }

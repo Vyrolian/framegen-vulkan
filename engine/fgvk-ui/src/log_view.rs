@@ -15,13 +15,15 @@ const SECOND: f64 = 1e9;
 const PART: u64 = 250_000_000;
 
 /// The charts, with the names of the main and the second line.
-const CHARTS: [(&str, Option<Timing>); 6] = [
+const CHARTS: [(&str, Option<Timing>); 8] = [
     ("FPS", None),
     ("Latency", Some(Timing::Simulation)),
     ("Displayed gap", Some(Timing::ShownGap)),
     ("Real gap change", Some(Timing::GapChange)),
     ("Midpoint error", Some(Timing::Midpoint)),
     ("Reflex hold", Some(Timing::Hold)),
+    ("Submission midpoint", Some(Timing::SubmitMidpoint)),
+    ("Submission spacing", Some(Timing::SubmitSpacing)),
 ];
 
 type Lines = [Vec<Point>; 2];
@@ -207,7 +209,7 @@ impl LogView {
         let font = TextStyle::Small.resolve(ui.style());
         let line = ui.text_style_height(&TextStyle::Small);
         let (names, unit) = match CHARTS[self.chart].1 {
-            None if self.log.has(Timing::ShownGap) => (["Displayed", "Game"], "FPS"),
+            None if self.log.has_displayed() => (["Displayed", "Game"], "FPS"),
             None => (["Submitted", "Game"], "FPS"),
             Some(_) => (["Median", "Longest"], "ms"),
         };

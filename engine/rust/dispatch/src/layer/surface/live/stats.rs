@@ -10,12 +10,16 @@ const SIM: usize = 2;
 const APP: usize = 3;
 const COPY: usize = 4;
 const MULTI: usize = 5;
-const SERIES: [&str; 6] = [
+const SUBMIT_MID: usize = 6;
+const SUBMIT_MULTI: usize = 7;
+const SERIES: [&str; 8] = [
     "midpoint",
     "gap",
     "simulation",
     "application",
     "copy",
+    "multi",
+    "midpoint",
     "multi",
 ];
 
@@ -92,6 +96,7 @@ impl Rate {
 
 #[derive(Clone, Copy)]
 enum Sample {
+    Unreliable,
     Game(u64),
     Output(u64),
     Shown(u64, u32),
@@ -102,6 +107,7 @@ enum Sample {
 
 #[derive(Default)]
 struct Period {
+    unreliable: bool,
     game: Rate,
     outputs: Rate,
     shown: Rate,
@@ -115,6 +121,7 @@ struct Period {
 impl Period {
     fn add(&mut self, sample: Sample) {
         match sample {
+            Sample::Unreliable => self.unreliable = true,
             Sample::Game(at) => self.game.add(at),
             Sample::Output(at) => self.outputs.add(at),
             Sample::Shown(at, flags) => {
@@ -154,7 +161,26 @@ impl Period {
                 let _ = write!(out, " {key}=-");
             }
         }
-        for (key, series) in SERIES.into_iter().zip(&self.timings) {
+        self.series(out, 0..SUBMIT_MID);
+    }
+
+    fn write_submission(&self, out: &mut String, context: u64, period: &str) {
+        let _ = write!(
+            out,
+            "fgvk-live-submit version=1 context={context} {period} unreliable={}",
+            u8::from(self.unreliable)
+        );
+        self.series(out, SUBMIT_MID..SERIES.len());
+    }
+
+    fn series(&self, out: &mut String, range: std::ops::Range<usize>) {
+        for index in range {
+            let key = SERIES[index];
+            let series = &self.timings[index];
+            if self.unreliable && matches!(index, MID | MULTI | GAP | SIM | APP) {
+                let _ = write!(out, " {key}=-");
+                continue;
+            }
             let _ = match series.percentiles() {
                 Some([a, b, c]) => write!(out, " {key}={a},{b},{c}"),
                 None => write!(out, " {key}=-"),
@@ -249,6 +275,8 @@ pub(super) struct Stats {
     expired: VecDeque<u64>,
     incomplete: VecDeque<u64>,
     sequence: Sequence,
+    submitted: Sequence,
+    last_shown: Option<u64>,
     last_output: u64,
     copies: VecDeque<u64>,
     early_copies: VecDeque<(u64, u64)>,
@@ -291,6 +319,17 @@ impl Stats {
         // The worker presents in ordinal order. Retire early queries even
         // for generated outputs and for records lost from the writer queue.
         self.last_output = ordinal;
+        // Measure the host calls independently, even without feedback.
+        // The real output carries the skip count for an incomplete group.
+        self.submitted
+            .next(tag, Some(started), false, &mut self.ready);
+        while let Some(sample) = self.ready.pop() {
+            match sample {
+                Sample::Timing(MID, ns) => self.add(now, Sample::Timing(SUBMIT_MID, ns)),
+                Sample::Timing(MULTI, ns) => self.add(now, Sample::Timing(SUBMIT_MULTI, ns)),
+                _ => {}
+            }
+        }
         let mut measured = None;
         self.early_copies.retain(|&(n, ns)| {
             if n == ordinal {
@@ -378,6 +417,10 @@ impl Stats {
         self.expired.push_back(id);
     }
 
+    pub(super) fn unreliable(&mut self, now: u64) {
+        self.add(now, Sample::Unreliable);
+    }
+
     pub(super) fn feedback(&mut self, now: u64, id: u64, shown: Option<(u64, u32)>) {
         if let Some(p) = self
             .pending
@@ -409,6 +452,12 @@ impl Stats {
             }
             let p = self.pending.pop_front().unwrap();
             if let Some(shown) = p.result {
+                // Compare in request order, never in callback arrival order.
+                if let Some(at) = shown {
+                    if self.last_shown.replace(at).is_some_and(|last| at <= last) {
+                        self.unreliable(now);
+                    }
+                }
                 while self.incomplete.front().is_some_and(|&n| n < p.tag.source) {
                     self.incomplete.pop_front();
                 }
@@ -434,6 +483,8 @@ impl Stats {
             recent.add(sample);
         }
         recent.write(out, context, "recent");
+        self.session.write_submission(out, context, "session");
+        recent.write_submission(out, context, "recent");
     }
 }
 
@@ -590,6 +641,30 @@ mod tests {
         assert_eq!(s.session.timings[MID].percentiles(), Some([0; 3]));
         assert_eq!(s.session.timings[MULTI].count, 3);
         assert_eq!(s.session.timings[MULTI].percentiles(), Some([0; 3]));
+    }
+
+    #[test]
+    fn repeated_display_times_do_not_replace_submission_measurements() {
+        let mut s = Stats::default();
+        for (i, us) in [1000, 6013, 11000].into_iter().enumerate() {
+            let n = i as u64 + 1;
+            let t = tag(n, usize::from(i == 1));
+            s.request(MS, t, n);
+            s.output(MS, t, us * 1000);
+        }
+        for (n, at) in [(2, 9), (1, 5), (3, 9)] {
+            s.feedback(MS, n, Some((at * MS, 6)));
+        }
+        let mut out = String::new();
+        s.write(&mut out, MS, 11);
+        assert!(out.contains("session unreliable=1 midpoint=13,13,13"));
+        assert!(out.contains("recent unreliable=1 midpoint=13,13,13"));
+        assert!(out.contains("lost=0"));
+        assert!(out.contains("vsync=0.0 midpoint=- gap=-"));
+        out.clear();
+        s.write(&mut out, 6 * SECOND, 11);
+        assert!(out.contains("session unreliable=1"));
+        assert!(out.contains("recent unreliable=0 midpoint=-"));
     }
 
     #[test]
