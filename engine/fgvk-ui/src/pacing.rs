@@ -26,6 +26,8 @@ pub enum Timing {
     SubmitSpacing,
     SubmitGap,
     SubmitDelay,
+    AntiLagSubmit,
+    AntiLagScreen,
     GapChange,
     Simulation,
     Application,
@@ -82,6 +84,7 @@ struct Raw {
     outputs: HashMap<(u64, u64), Output>, // By context and ordinal.
     reflex_ids: HashMap<(u64, u64), Marker>,
     sources: HashMap<(u64, u64), u64>,
+    anti_lag: HashMap<(u64, u64), (u64, u64)>,
     simulations: Vec<(u64, Marker)>,
     sleeps: Vec<u64>,
     copies: Vec<((u64, u64), u64)>,
@@ -98,6 +101,7 @@ impl Raw {
         }
         let mut event = "";
         let mut chain = None;
+        let mut anti_lag = 0;
         let (mut context, mut source, mut ordinal, mut generated) = (0, 0, 0, 0);
         let (mut at, mut arrival, mut clock, mut flags, mut id, mut on) = (0, 0, 0, 0, 0, 0);
         let (mut begin, mut end, mut period, mut failed) = (0u64, 0u64, 0f64, false);
@@ -119,6 +123,7 @@ impl Raw {
                 "flags" => flags = number(),
                 "arrival_ns" => arrival = number(),
                 "entered_ns" => output.entered = number(),
+                "anti_lag_ns" => anti_lag = number(),
                 "scheduled_ns" => output.scheduled = number(),
                 "started_ns" => output.started = number(),
                 "feedback" => output.asked = value == "1",
@@ -134,6 +139,12 @@ impl Raw {
         let key = (context, ordinal);
         match event {
             "source" => {
+                if anti_lag != 0 && anti_lag <= output.entered {
+                    self.anti_lag
+                        .entry((context, source))
+                        .and_modify(|sample| *sample = (0, 0))
+                        .or_insert((output.entered, anti_lag));
+                }
                 if id != 0 {
                     self.reflex_ids.insert((context, source), (chain, id));
                 }
@@ -282,7 +293,24 @@ impl Raw {
             for &((context, ordinal), output) in swapchain.iter() {
                 log.outputs.push((output.started, output.modes));
                 submitted.next(&mut log, ordinal, output.modes, Some(output.started), true);
+                let anti_lag = self
+                    .anti_lag
+                    .get(&(context, output.source))
+                    .copied()
+                    .filter(|&(entered, start)| {
+                        start != 0
+                            && entered == output.entered
+                            && output.has_entry
+                            && output.started >= entered
+                    });
                 if !output.modes.generated && output.has_entry && output.started >= output.entered {
+                    if let Some((_, start)) = anti_lag {
+                        log.add(
+                            Timing::AntiLagSubmit,
+                            output.started,
+                            output.started - start,
+                        );
+                    }
                     log.add(
                         Timing::SubmitDelay,
                         output.started,
@@ -331,6 +359,9 @@ impl Raw {
                 match (generated, simulation) {
                     (false, simulation) => {
                         log.add(Timing::Application, at, at - output.entered);
+                        if let Some((_, start)) = anti_lag {
+                            log.add(Timing::AntiLagScreen, at, at - start);
+                        }
                         if let Some(start) = simulation {
                             log.add(Timing::Simulation, at, at - start);
                         }
@@ -591,6 +622,10 @@ impl Log {
         };
         let spread = |kind| Some(self.spread(kind, period)?.map(|ns| (ns + 500) / 1000));
         Period {
+            anti_lag: live::AntiLag {
+                submit: spread(Timing::AntiLagSubmit),
+                screen: spread(Timing::AntiLagScreen),
+            },
             host: live::Host {
                 gap: spread(Timing::SubmitGap),
                 delay: spread(Timing::SubmitDelay),
@@ -909,6 +944,12 @@ pub(crate) mod tests {
             let at = if i == 8 { sent - 1 } else { sent + MS };
             let _ = writeln!(
                 text,
+                "{HEADER}context=1 source={i} event=source entered_ns={} anti_lag_ns={}",
+                sent - 2 * MS,
+                sent - 9 * MS
+            );
+            let _ = writeln!(
+                text,
                 "{tag} event=output entered_ns={} started_ns={sent} feedback=1",
                 sent - 2 * MS
             );
@@ -922,6 +963,10 @@ pub(crate) mod tests {
         let period = log.period(&all);
         assert_eq!(period.host.display_counts, Some([0, 0, 2, 6]));
         assert_eq!(period.host.delay, Some([2000; 3]));
+        assert_eq!(period.anti_lag.submit, Some([9000; 3]));
+        assert_eq!(period.anti_lag.screen, Some([10000; 3]));
+        assert_eq!(log.timing(Timing::AntiLagSubmit, &all).len(), 15);
+        assert_eq!(log.timing(Timing::AntiLagScreen, &all).len(), 6);
         assert_eq!(period.host.gap, Some([0; 3]));
         assert_eq!(log.timing(Timing::SubmitDelay, &all).len(), 15);
         assert_eq!(log.timing(Timing::SubmitGap, &all).len(), 13);

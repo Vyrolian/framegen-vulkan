@@ -90,6 +90,8 @@ If a present ends early with an error, the point stays set, and the next blockin
 
 **Why the driver cannot do it.** The driver counts one frame from one `vkQueuePresentKHR` to the next. With generated frames it sees two or more for each frame of the game, takes a frame for half as long as it is or less, and lets the game go far too early.
 
+For [diagnostics](diagnostics.md#live-readings) the layer retains the return time already measured by the hold. It consumes that time once when setting the next release point. Both points must be active, with a single outstanding input and no intervening second input. The return must follow the previous present's admission and precede or coincide with entry to this present. This ordering estimates the association when a game supplies no frame ID. The timestamp never participates in scheduling.
+
 **Who holds.** The call goes to the newest tracked swapchain of the device that has not retired. A thread can still have a reference to a retired swapchain from its last present. If none remain eligible, the driver handles the call.
 
 | Call | The swapchain generates and the release controller is on | Otherwise |

@@ -4,7 +4,7 @@
 mod parse;
 mod stats;
 pub use stats::Reading;
-pub(crate) use stats::{table, Host, Period, Submission};
+pub(crate) use stats::{table, AntiLag, Host, Period, Submission};
 #[cfg(test)]
 mod tests;
 
@@ -198,6 +198,7 @@ impl Follower {
         let mut periods = [None, None];
         let mut submissions = [None, None];
         let mut host = [None, None];
+        let mut anti_lag = [None, None];
         let mut invalid = false;
         let mut simulation = Latency::default();
         let mut application = Latency::default();
@@ -213,6 +214,8 @@ impl Follower {
                 submissions[index] = Some((context, data));
             } else if let Some((index, context, data)) = stats::host(line) {
                 host[index] = Some((context, data));
+            } else if let Some((index, context, data)) = stats::anti_lag(line) {
+                anti_lag[index] = Some((context, data));
             } else if let Some(record) = parse_line(line) {
                 readings.apply(record);
             } else if let Some(values) =
@@ -227,13 +230,18 @@ impl Follower {
                 idle = true;
             }
         }
-        for ((period, extra), host) in periods.iter_mut().zip(submissions).zip(host) {
+        for (((period, extra), host), anti_lag) in
+            periods.iter_mut().zip(submissions).zip(host).zip(anti_lag)
+        {
             let Some(p) = period else { continue };
             if let Some((_, data)) = extra.filter(|(context, _)| *context == p.context) {
                 p.submission = data;
             }
             if let Some((_, data)) = host.filter(|(context, _)| *context == p.context) {
                 p.host = data;
+            }
+            if let Some((_, data)) = anti_lag.filter(|(context, _)| *context == p.context) {
+                p.anti_lag = data;
             }
         }
         if let [Some(session), Some(recent)] = periods {

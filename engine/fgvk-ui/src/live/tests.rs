@@ -653,6 +653,31 @@ fn unreliable_display_hides_only_empty_display_series() {
 }
 
 #[test]
+fn anti_lag_estimates_keep_their_own_context_and_endpoint() {
+    let session = format!("{STATS}\nfgvk-live-antilag version=1 context=17 session submit=24100,25200,26300 screen=32400,33100,35900");
+    let recent = format!(
+        "{RECENT}\nfgvk-live-antilag version=1 context=17 recent submit=31100,32200,33300 screen=-"
+    );
+    let rows = panel(&session, &recent);
+    let [_, Row::Table(readings)] = rows.as_slice() else {
+        panic!()
+    };
+    let row = |label| readings.iter().find(|r| r.label == label).unwrap();
+    assert_eq!(row("Anti-Lag to submit (est.) — median").session, "24.1 ms");
+    assert_eq!(row("Anti-Lag to submit (est.) — p99").recent, "33.3 ms");
+    assert_eq!(row("Anti-Lag to screen (est.) — p95").session, "33.1 ms");
+    assert_eq!(row("Anti-Lag to screen (est.) — median").recent, "—");
+    let rows = panel(
+        &session.replace("context=17 session submit=", "context=19 session submit="),
+        RECENT,
+    );
+    let [_, Row::Table(readings)] = rows.as_slice() else {
+        panic!()
+    };
+    assert!(!readings.iter().any(|r| r.label.contains("Anti-Lag")));
+}
+
+#[test]
 fn host_timing_and_display_counts_have_distinct_sources() {
     let session=format!("{STATS}\nfgvk-live-submit version=1 context=17 session unreliable=1 midpoint=9,22,55 multi=-\nfgvk-live-host version=1 context=17 session mid=2 multi=0 gap_count=1 latency=3 gap=60,201,800 delay=17890,23000,25400");
     let recent=format!("{RECENT}\nfgvk-live-host version=1 context=18 recent mid=1 multi=0 gap_count=0 latency=2 gap=1,2,3 delay=4,5,6");

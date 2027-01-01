@@ -24,7 +24,7 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 
 | Event | Fields |
 | --- | --- |
-| `source` | Source number, application entry time, Reflex frame ID and process-local swapchain key, including sources without output |
+| `source` | Source number, application entry time, Reflex frame ID and process-local swapchain key, including sources without output. An optional `anti_lag_ns` dates the end of FGVK’s Anti-Lag input wait on the host clock. |
 | `simulation` | Swapchain key, Reflex frame ID and the time when the game marked its simulation start |
 | `reflex` | Low latency, boost and shortest frame in microseconds, as they were asked for. Only when they change |
 | `wait` | What the layer's own wait knew when the source arrived, see below |
@@ -85,6 +85,8 @@ The device holds an exclusive file lock from its first successful swapchain crea
 The optional pair of `fgvk-live-submit version=1` lines follows the two statistics lines. Each carries the same context and period, an `unreliable` bit and `midpoint` and `multi` percentiles in microseconds. Submission spacing uses present call start times in ordinal order independently of presentation feedback. Incomplete groups are excluded. This measurement survives a compositor discard because the present call happened.
 
 An optional `fgvk-live-host version=1` line for each context and period reports counts of usable displayed midpoint, multi-output spacing, real gap change and application latency samples in `mid`, `multi`, `gap_count` and `latency`. The two timing triples use the host monotonic clock. The `gap` series measures the absolute change between consecutive intervals at real present calls to the driver. The `delay` series measures the time between application present entry and the corresponding real present call to the driver. Missing or reversed entry times give no sample. Saved logs use `entered_ns` and `started_ns` directly for this measurement. Neither series estimates screen time.
+
+An optional `fgvk-live-antilag version=1` line carries a context, period and `submit` and `screen` triples in microseconds. Both start at the end of the layer's [Anti-Lag input wait](waits.md#games-that-tell-when-they-read-their-input). The estimates use the real output only. Submit ends at the lower present call and screen at the validated presentation time. The saved analyzer uses the source context, number and matching entry time. Neither estimate uses Reflex IDs or substitutes for simulation latency.
 
 The writer checks feedback in request order, including the latency attached to each request. When a display time predates the request on the compositor clock or fails to increase, the writer removes the suspect display midpoint, spacing, real gap change and latency samples from both histograms. This exclusion reaches back only through the current five-second window and stops at the last change of VSync or zero-copy flags. The writer resumes display timing after five seconds without another invalid time or when either flag changes. Earlier reliable measurements remain visible as Partial.
 

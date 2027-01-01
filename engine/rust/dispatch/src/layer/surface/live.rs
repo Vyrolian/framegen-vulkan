@@ -43,6 +43,7 @@ pub(in crate::layer) struct Routes {
 #[derive(Clone, Copy, Default)]
 pub(in crate::layer) struct Frame {
     pub entered: u64,
+    pub anti_lag_ns: u64,
     pub reflex: u64,
     pub swapchain: vk::SwapchainKHR,
     pub multiplier: usize,
@@ -167,6 +168,7 @@ struct Source {
     context: u64,
     ordinal: u64,
     entered: u64,
+    anti_lag_ns: u64,
     simulation: u64,
 }
 
@@ -251,17 +253,22 @@ impl Latency {
             context: tag.context,
             ordinal: tag.source,
             entered: frame.entered,
+            anti_lag_ns: if frame.anti_lag_ns <= frame.entered {
+                frame.anti_lag_ns
+            } else {
+                0
+            },
             simulation,
         };
     }
 
-    fn presented(&mut self, tag: Tag, request: Request, at: u64, now: u64) -> [Option<u64>; 2] {
+    fn presented(&mut self, tag: Tag, request: Request, at: u64, now: u64) -> [Option<u64>; 3] {
         if tag.context != self.context
             || tag.source < self.first
             || request.clock == 0
             || at < request.clock
         {
-            return [None; 2];
+            return [None; 3];
         }
         let source = self.sources[tag.source as usize % HISTORY];
         if source.context != tag.context
@@ -269,7 +276,7 @@ impl Latency {
             || source.entered == 0
             || source.entered > request.at
         {
-            return [None; 2];
+            return [None; 3];
         }
         // Both presentation times share the compositor's clock. Bridge it to
         // the host clock at the midpoint of the interval around its sample.
@@ -286,9 +293,11 @@ impl Latency {
         // The ordered statistics reader decides whether the timestamps of
         // this output are usable. The legacy means above retain both roles.
         if output == 0 {
-            [simulation, Some(application)].map(|ns| ns.map(|v| v.round() as u64))
+            let anti_lag = (source.anti_lag_ns != 0)
+                .then(|| screen + (request.at - source.anti_lag_ns) as f64);
+            [simulation, Some(application), anti_lag].map(|ns| ns.map(|v| v.round() as u64))
         } else {
-            [None; 2]
+            [None; 3]
         }
     }
 
@@ -517,12 +526,12 @@ impl Readings {
                     .find(|l| l.context == tag.context && tag.source >= l.first)
                 {
                     let source = l.sources[tag.source as usize % HISTORY];
-                    let entered = if source.context == tag.context && source.ordinal == tag.source {
-                        source.entered
+                    let times = if source.context == tag.context && source.ordinal == tag.source {
+                        [source.entered, source.anti_lag_ns]
                     } else {
-                        0
+                        [0, 0]
                     };
-                    l.stats.output(now, tag, started, entered);
+                    l.stats.output(now, tag, started, times);
                 }
                 let window = self.window(tag.context);
                 window.outputs += 1;
@@ -733,6 +742,38 @@ mod tests {
         let mut out = String::new();
         latency.write(&mut out, now);
         out.replace(".0000", "")
+    }
+
+    #[test]
+    fn anti_lag_is_independent_of_simulation_and_rejects_reversed_times() {
+        let mut l = Latency::default();
+        let source = tag(17, 1, 0);
+        l.source(
+            source,
+            Frame {
+                anti_lag_ns: 7 * MS,
+                ..frame(0, 2)
+            },
+        );
+        assert_eq!(
+            l.presented(source, REQUEST, 12 * MS, 16 * MS),
+            [None, Some(4 * MS), Some(8 * MS)]
+        );
+        assert_eq!(
+            l.presented(tag(17, 1, 1), REQUEST, 12 * MS, 16 * MS),
+            [None; 3]
+        );
+        l.source(
+            source,
+            Frame {
+                anti_lag_ns: 13 * MS,
+                ..frame(0, 2)
+            },
+        );
+        assert_eq!(
+            l.presented(source, REQUEST, 12 * MS, 16 * MS),
+            [None, Some(4 * MS), None]
+        );
     }
 
     #[test]

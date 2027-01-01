@@ -26,11 +26,18 @@ pub(crate) struct Host {
     pub display_counts: Option<[u64; 4]>,
 }
 
+#[derive(Default)]
+pub(crate) struct AntiLag {
+    pub submit: Percentiles,
+    pub screen: Percentiles,
+}
+
 /// What the table shows for one period.
 #[derive(Default)]
 pub(crate) struct Period {
     pub submission: Submission,
     pub host: Host,
+    pub anti_lag: AntiLag,
     pub context: u64,
     pub game: Option<f64>,
     pub shown: Option<f64>,
@@ -79,6 +86,7 @@ pub(super) fn parse(line: &str) -> Option<(usize, Period)> {
     let period = Period {
         submission: Submission::default(),
         host: Host::default(),
+        anti_lag: AntiLag::default(),
         context,
         game: number(field("game=")?, 1e9)?,
         shown: number(field("shown=")?, 1e9)?,
@@ -98,6 +106,24 @@ pub(super) fn parse(line: &str) -> Option<(usize, Period)> {
         multi: triple(field("multi=")?)?,
     };
     it.next().is_none().then_some((index, period))
+}
+
+pub(super) fn anti_lag(line: &str) -> Option<(usize, u64, AntiLag)> {
+    let mut fields = line
+        .strip_prefix("fgvk-live-antilag version=1 ")?
+        .split_ascii_whitespace();
+    let context = fields.next()?.strip_prefix("context=")?.parse().ok()?;
+    let index = match fields.next()? {
+        "session" => 0,
+        "recent" => 1,
+        _ => return None,
+    };
+    let submit = triple(fields.next()?.strip_prefix("submit=")?)?;
+    let screen = triple(fields.next()?.strip_prefix("screen=")?)?;
+    fields
+        .next()
+        .is_none()
+        .then_some((index, context, AntiLag { submit, screen }))
 }
 
 pub(super) fn host(line: &str) -> Option<(usize, u64, Host)> {
@@ -284,6 +310,14 @@ pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
             millis,
             "Absolute change between consecutive gaps in displayed real frames.",
         );
+    }
+    if periods.iter().any(|p| p.anti_lag.submit.is_some()) {
+        series("Anti-Lag to submit (est.)", periods.map(|p| p.anti_lag.submit), latency,
+            "From the end of FGVK’s Anti-Lag input wait to the real frame’s present call to the driver. Includes game rendering. The input call is matched by order, without a frame ID. Excludes display time.");
+    }
+    if periods.iter().any(|p| p.anti_lag.screen.is_some()) {
+        series("Anti-Lag to screen (est.)", periods.map(|p| p.anti_lag.screen), latency,
+            "From the end of FGVK’s Anti-Lag input wait to the real frame’s reported display time. Matched by order. Excludes mouse and panel latency. Only reliable display timestamps count.");
     }
     if periods.iter().any(|p| p.simulation.is_some()) {
         series(

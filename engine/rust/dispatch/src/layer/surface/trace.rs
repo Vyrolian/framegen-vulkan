@@ -304,8 +304,8 @@ enum Record {
         host: u64,
         deviation: u64,
     },
-    /// The Reflex frame that a source belongs to.
-    Source(Tag, vk::SwapchainKHR, u64, u64),
+    /// Present identity, application entry and optional Anti-Lag input timestamp.
+    Source(Tag, vk::SwapchainKHR, u64, u64, u64),
     Wait(Tag, Wait),
     Simulation {
         swapchain: vk::SwapchainKHR,
@@ -357,8 +357,13 @@ impl Record {
                 "framegen-vulkan: Rust pacing context={context} ordinal={ordinal} event=copy-gpu begin_ticks={begin} end_ticks={end} period_ns={period}"),
             Self::Generation { context, source, count, ticks: [begin, copy, first], period, ready } => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} source={source} event=generation-gpu count={count} source_copy_end_ticks={copy} g1_end_ticks={first} period_ns={period} worker_ready_ns={ready} source_copy_begin_ticks={begin}"),
-            Self::Source(Tag { context, source, .. }, chain, id, entered) => return writeln!(file,
-                "framegen-vulkan: Rust pacing context={context} source={source} event=source reflex_id={id} chain={} entered_ns={entered}", chain_key(chain)),
+            Self::Source(Tag { context, source, .. }, chain, id, entered, anti_lag) => {
+                write!(file, "framegen-vulkan: Rust pacing context={context} source={source} event=source reflex_id={id} chain={} entered_ns={entered}", chain_key(chain))?;
+                if anti_lag != 0 {
+                    write!(file, " anti_lag_ns={anti_lag}")?;
+                }
+                return writeln!(file);
+            }
             Self::Wait(Tag { context, source, .. }, Wait { ready, first, dry, returned, release, slept, behind, end }) => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} source={source} event=wait ready_ns={ready} first_ns={first} dry_ns={dry} returned_ns={returned} release_ns={release} held={} behind={behind} end_ns={end}", held(slept)),
             Self::Simulation { swapchain, id, at } => return writeln!(file,
@@ -715,6 +720,7 @@ impl Trace {
             frame.swapchain,
             frame.reflex,
             self.arrival[0],
+            0,
         ));
     }
 
@@ -732,6 +738,7 @@ impl Trace {
                 frame.swapchain,
                 frame.reflex,
                 frame.entered,
+                frame.anti_lag_ns,
             ));
         }
         if frame.wait.ready != 0 {

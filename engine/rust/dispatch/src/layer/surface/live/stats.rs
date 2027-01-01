@@ -14,7 +14,9 @@ const SUBMIT_MID: usize = 6;
 const SUBMIT_MULTI: usize = 7;
 const SUBMIT_GAP: usize = 8;
 const SUBMIT_DELAY: usize = 9;
-const SERIES: [&str; 10] = [
+const ANTI_LAG_SUBMIT: usize = 10;
+const ANTI_LAG_SCREEN: usize = 11;
+const SERIES: [&str; 12] = [
     "midpoint",
     "gap",
     "simulation",
@@ -25,6 +27,8 @@ const SERIES: [&str; 10] = [
     "multi",
     "gap",
     "delay",
+    "submit",
+    "screen",
 ];
 
 /// One microsecond resolution through 1024 µs. Double the bucket width every
@@ -186,7 +190,14 @@ impl Period {
         self.series(out, SUBMIT_MID..SUBMIT_GAP);
         let _ = write!(out, "fgvk-live-host version=1 context={context} {period} mid={} multi={} gap_count={} latency={}",
             self.timings[MID].count, self.timings[MULTI].count, self.timings[GAP].count, self.timings[APP].count);
-        self.series(out, SUBMIT_GAP..SERIES.len());
+        self.series(out, SUBMIT_GAP..ANTI_LAG_SUBMIT);
+        if self.timings[ANTI_LAG_SUBMIT].count != 0 || self.timings[ANTI_LAG_SCREEN].count != 0 {
+            let _ = write!(
+                out,
+                "fgvk-live-antilag version=1 context={context} {period}"
+            );
+            self.series(out, ANTI_LAG_SUBMIT..SERIES.len());
+        }
     }
 
     fn series(&self, out: &mut String, range: std::ops::Range<usize>) {
@@ -208,7 +219,7 @@ struct Pending {
     entered: u64,
     flags: u32,
     early: bool,
-    latency: [Option<u64>; 2],
+    latency: [Option<u64>; 3],
     // A discarded output has no on-screen time.
     result: Option<Option<u64>>,
 }
@@ -326,7 +337,13 @@ impl Stats {
         self.add(now, Sample::Game(if entered == 0 { now } else { entered }));
     }
 
-    pub(super) fn output(&mut self, now: u64, tag: Tag, started: u64, entered: u64) {
+    pub(super) fn output(
+        &mut self,
+        now: u64,
+        tag: Tag,
+        started: u64,
+        [entered, anti_lag]: [u64; 2],
+    ) {
         let ordinal = tag.ordinal;
         if ordinal != 0 && ordinal <= self.last_output {
             return;
@@ -366,6 +383,9 @@ impl Stats {
         }
         if entered != 0 && entered <= started {
             self.add(now, Sample::Timing(SUBMIT_DELAY, started - entered));
+            if anti_lag != 0 && anti_lag <= entered {
+                self.add(now, Sample::Timing(ANTI_LAG_SUBMIT, started - anti_lag));
+            }
         }
         if let Some(ns) = measured {
             self.add(now, Sample::Timing(COPY, ns));
@@ -428,7 +448,7 @@ impl Stats {
             entered: now,
             flags: 0,
             early: false,
-            latency: [None; 2],
+            latency: [None; 3],
             result: None,
         });
     }
@@ -464,7 +484,11 @@ impl Stats {
             if self.last_bad.replace(now).is_none() {
                 self.expire(now);
                 for (_, sample) in self.recent.iter_mut().rev().take(self.run_samples) {
-                    if let Sample::Timing(metric @ (MID | MULTI | GAP | SIM | APP), ns) = *sample {
+                    if let Sample::Timing(
+                        metric @ (MID | MULTI | GAP | SIM | APP | ANTI_LAG_SCREEN),
+                        ns,
+                    ) = *sample
+                    {
                         self.session.timings[metric].remove(ns);
                         *sample = Sample::Unreliable;
                     }
@@ -477,7 +501,7 @@ impl Stats {
     }
 
     pub(super) fn feedback(&mut self, now: u64, id: u64, shown: Option<(u64, u32)>) {
-        self.answer(now, id, shown, 0, [None; 2]);
+        self.answer(now, id, shown, 0, [None; 3]);
     }
 
     pub(super) fn answer(
@@ -486,7 +510,7 @@ impl Stats {
         id: u64,
         shown: Option<(u64, u32)>,
         clock: u64,
-        latency: [Option<u64>; 2],
+        latency: [Option<u64>; 3],
     ) {
         if let Some(p) = self
             .pending
@@ -528,7 +552,7 @@ impl Stats {
                     if !self.usable(now, &p, at) {
                         continue;
                     }
-                    for (metric, value) in [SIM, APP].into_iter().zip(p.latency) {
+                    for (metric, value) in [SIM, APP, ANTI_LAG_SCREEN].into_iter().zip(p.latency) {
                         if let Some(ns) = value {
                             self.add(now, Sample::Timing(metric, ns));
                         }
@@ -585,6 +609,36 @@ mod tests {
     }
 
     #[test]
+    fn anti_lag_estimates_only_use_real_outputs_and_survive_bad_feedback_only_on_host() {
+        let mut s = Stats::default();
+        for (i, g) in [(1, 1), (2, 0), (3, 0)] {
+            let at = (i + 3) * MS;
+            s.output(
+                at,
+                tag(i, g),
+                at,
+                [at - 2 * MS, if i == 3 { at - MS } else { at - 3 * MS }],
+            );
+        }
+        assert_eq!(s.session.timings[ANTI_LAG_SUBMIT].count, 1);
+        s.request(7 * MS, tag(2, 0), 2);
+        s.answer(
+            8 * MS,
+            2,
+            Some((8 * MS, 6)),
+            7 * MS,
+            [None, Some(5 * MS), Some(6 * MS)],
+        );
+        let mut out = String::new();
+        s.write(&mut out, 8 * MS, 11);
+        assert!(out.contains("fgvk-live-antilag version=1 context=11 recent submit=3000,3000,3000 screen=6000,6000,6000"));
+        s.request(9 * MS, tag(3, 0), 3);
+        s.answer(10 * MS, 3, Some((8 * MS, 6)), 9 * MS, [None; 3]);
+        assert_eq!(s.session.timings[ANTI_LAG_SCREEN].count, 0);
+        assert_eq!(s.session.timings[ANTI_LAG_SUBMIT].count, 1);
+    }
+
+    #[test]
     fn quantiles_interpolate_and_remain_bounded() {
         let mut h = Histogram::default();
         assert_eq!(h.percentiles(), None);
@@ -616,7 +670,7 @@ mod tests {
     fn real_copies_join_by_ordinal_and_never_use_generated_ticks() {
         let mut s = Stats::default();
         for n in 1..=4 {
-            s.output(MS, tag(n, (n % 2) as usize), MS, 0);
+            s.output(MS, tag(n, (n % 2) as usize), MS, [0, 0]);
         }
         s.copy(MS, 1, [0, 45_000_000], 1.);
         s.copy(MS, 2, [10, 100_010], 2.);
@@ -629,20 +683,20 @@ mod tests {
     #[test]
     fn placed_copies_do_not_displace_a_worker_query_or_count_twice() {
         let mut s = Stats::default();
-        s.output(MS, tag(1, 0), MS, 0);
+        s.output(MS, tag(1, 0), MS, [0, 0]);
         s.copy(MS, 2, [0, MS], 1.);
         s.copy(MS, 3, [0, 100_000], 2.);
         s.copy(MS, 3, [0, MS], 1.);
-        s.output(MS, tag(2, 1), MS, 0);
-        s.output(MS, tag(3, 0), MS, 0);
+        s.output(MS, tag(2, 1), MS, [0, 0]);
+        s.output(MS, tag(3, 0), MS, [0, 0]);
         s.copy(MS, 2, [0, MS], 1.);
         s.copy(MS, 3, [0, MS], 1.);
-        s.output(MS, tag(3, 0), MS, 0);
+        s.output(MS, tag(3, 0), MS, [0, 0]);
         assert_eq!(s.session.timings[COPY].count, 1);
         assert_eq!(s.session.timings[COPY].percentiles(), Some([200; 3]));
         for n in 4..4 + HISTORY as u64 {
             s.copy(MS, n, [0, 91_000], 1.);
-            s.output(MS, tag(n, 0), MS, 0);
+            s.output(MS, tag(n, 0), MS, [0, 0]);
         }
         assert!(s.early_copies.is_empty());
         s.copy(MS, 1, [0, 500_000], 1.);
@@ -660,7 +714,7 @@ mod tests {
         }
         assert_eq!(s.early_copies.len(), HISTORY);
         for ordinal in n + 1..=2 * n {
-            s.output(MS, tag(ordinal, 0), MS, 0);
+            s.output(MS, tag(ordinal, 0), MS, [0, 0]);
         }
         assert!(s.early_copies.is_empty());
         assert_eq!(s.copies.len(), HISTORY);
@@ -729,8 +783,8 @@ mod tests {
             let id = i as u64 + 1;
             let t = tag(id, i % 2);
             s.request(MS, t, id);
-            s.output(MS, t, sent * MS, entered * MS);
-            s.answer(MS, id, Some((4 * MS, 6)), sent * MS, [None; 2]);
+            s.output(MS, t, sent * MS, [entered * MS, 0]);
+            s.answer(MS, id, Some((4 * MS, 6)), sent * MS, [None; 3]);
         }
         assert_eq!(s.session.timings[SUBMIT_DELAY].count, 3);
         assert_eq!(s.session.timings[SUBMIT_GAP].percentiles(), Some([2000; 3]));
@@ -738,10 +792,10 @@ mod tests {
         let mut out = String::new();
         s.write(&mut out, MS, 11);
         assert!(out.contains("session mid=0 multi=0 gap_count=0 latency=0 gap=2000,2000,2000 delay=10000,10000,10000"));
-        s.output(2 * MS, tag(6, 0), 35 * MS, 0);
-        s.output(2 * MS, tag(7, 0), 40 * MS, 41 * MS);
+        s.output(2 * MS, tag(6, 0), 35 * MS, [0, 0]);
+        s.output(2 * MS, tag(7, 0), 40 * MS, [41 * MS, 0]);
         assert_eq!(s.session.timings[SUBMIT_DELAY].count, 3);
-        s.output(3 * MS, tag(8, 0), 50 * MS, 42 * MS);
+        s.output(3 * MS, tag(8, 0), 50 * MS, [42 * MS, 0]);
         assert_eq!(s.session.timings[SUBMIT_DELAY].count, 4);
     }
 
@@ -752,7 +806,7 @@ mod tests {
             let n = i as u64 + 1;
             let t = tag(n, usize::from(i == 1));
             s.request(MS, t, n);
-            s.output(MS, t, us * 1000, 0);
+            s.output(MS, t, us * 1000, [0, 0]);
         }
         for (n, at) in [(2, 9), (1, 5), (3, 9)] {
             s.feedback(MS, n, Some((at * MS, 6)));
@@ -780,7 +834,7 @@ mod tests {
                 i,
                 Some((at, flags)),
                 if early { at + 1 } else { at - 1 },
-                [None, Some(at)],
+                [None, Some(at), None],
             );
         };
         answer(&mut s, 1, MS, 15, false);
@@ -876,7 +930,7 @@ mod tests {
         let mut s = Stats::default();
         for t in [MS, 11 * MS, 6 * SECOND, 6 * SECOND + 20 * MS] {
             s.game(t, t);
-            s.output(t, tag(t, 0), t, 0);
+            s.output(t, tag(t, 0), t, [0, 0]);
             s.copy(t, t, [0, if t < SECOND { 10_000 } else { 200_000 }], 1.);
         }
         let mut out = String::new();

@@ -331,6 +331,8 @@ struct Latency {
     previous: Time,
     /// Deadline wait inside the preceding present, before the release wait.
     present_wait: u64,
+    /// End of a unique input hold in this source interval, for the trace.
+    anti_lag: Time,
     /// The latest arrival, for the trace.
     wait: Wait,
     gated: u64,
@@ -585,8 +587,19 @@ impl Live {
     ) -> Frame {
         let applied = self.runtime.applied();
         let clock = Trace::arrival_time().saturating_sub(release::now().ns());
+        let anti_lag = self.latency.anti_lag;
+        let anti_lag_ns = if anti_lag == Time::ZERO {
+            0
+        } else {
+            clock.saturating_add(anti_lag.ns())
+        };
         Frame {
             entered,
+            anti_lag_ns: if anti_lag_ns <= entered {
+                anti_lag_ns
+            } else {
+                0
+            },
             reflex,
             swapchain,
             multiplier: if applied.active() {
@@ -643,6 +656,7 @@ impl Live {
     ) -> Result<Turn> {
         let selected = self.profiles.settings.snapshot(false);
         let admitted = release::now();
+        self.latency.anti_lag = Time::ZERO;
         let mut now = admitted;
         self.follow_settings(device, now, selected);
         let p = self.runtime.applied();
@@ -750,6 +764,7 @@ impl Live {
             predicting || delayed && rules[Rule::Prediction] != 0,
             interval,
         );
+        let previous = self.latency.previous;
         self.latency
             .arrived(&self.token, now, handed, slowest, rules, feedback);
         let point = Point {
@@ -762,7 +777,10 @@ impl Live {
                 deadline: release - interval,
                 ..point
             }));
-            self.token.set_input(delayed.then_some(point), interval);
+            let marker = self.token.set_input(delayed.then_some(point), interval);
+            if previous < marker && marker <= handed.at {
+                self.latency.anti_lag = marker;
+            }
         }
         if let Some(link) = self
             .link

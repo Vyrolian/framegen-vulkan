@@ -93,6 +93,8 @@ struct Input {
     interval: u64,
     /// Frames that began and were not presented yet.
     open: u64,
+    /// A single Anti-Lag input return since the previous present, for diagnostics only.
+    anti_lag: Time,
     /// Presents since it last told. None if it never did.
     untold: Option<u32>,
 }
@@ -220,13 +222,22 @@ impl Owner {
 
     /// The application presented, and its next frame starts here, or where the
     /// driver lets it. `interval` is the shortest time between two, or zero.
-    pub fn set_input(&self, next: Option<Point>, interval: u64) {
+    /// A timestamp is available only for one outstanding start. vkd3d-proton
+    /// can report several starts before either present.
+    pub fn set_input(&self, next: Option<Point>, interval: u64) -> Time {
         let mut input = lock(&self.input);
+        let marker = std::mem::take(&mut input.anti_lag);
+        let matched = input.open == 1 && input.next.is_some() && next.is_some();
         (input.next, input.interval) = (next, interval);
         input.open = input.open.saturating_sub(1);
         input.untold = input.untold.map(|n| n.saturating_add(1));
         drop(input);
         self.gpu.wake();
+        if matched {
+            marker
+        } else {
+            Time::ZERO
+        }
     }
 
     /// The application tells when it reads its input, so that is where it is
@@ -262,6 +273,13 @@ impl Owner {
         // The GPU has nothing left to do, and the frames before this one did
         // not come in all that time. They never will.
         let idle = last >= input.next.map(|next| next.source);
+        // A second input before present invalidates the association even
+        // when idle recovery below discards the old count.
+        input.anti_lag = if input.open == 0 {
+            returned.at
+        } else {
+            Time::ZERO
+        };
         if idle && returned.slept != Slept::Not {
             input.open = 0;
         }
@@ -913,6 +931,27 @@ mod tests {
         assert!(second.owner.is_some());
         assert_eq!(second.at, at(7 * MS));
         assert!(gate.is_empty());
+    }
+
+    #[test]
+    fn anti_lag_timestamp_requires_a_single_input_between_presents() {
+        let owner = Owner::default();
+        let next = Some(Point {
+            deadline: Time::ZERO,
+            source: 1,
+        });
+        assert_eq!(owner.set_input(next, 0), Time::ZERO);
+        let start = now();
+        owner.hold_input(Time::ZERO);
+        let marker = owner.set_input(next, 0);
+        assert!(marker >= start && marker <= now());
+        assert_eq!(owner.set_input(next, 0), Time::ZERO);
+        owner.hold_input(Time::ZERO);
+        owner.hold_input(Time::ZERO);
+        assert_eq!(owner.set_input(next, 0), Time::ZERO);
+        assert_eq!(owner.set_input(next, 0), Time::ZERO);
+        owner.hold_input(Time::ZERO);
+        assert_eq!(owner.set_input(None, 0), Time::ZERO);
     }
 
     #[test]
