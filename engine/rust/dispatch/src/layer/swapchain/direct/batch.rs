@@ -596,7 +596,7 @@ impl Group {
     /// `from` is the display time of the output, or zero.
     fn present_output(
         &mut self,
-        request: Request,
+        mut request: Request,
         suboptimal: bool,
         ordinal: usize,
         from: u64,
@@ -605,10 +605,18 @@ impl Group {
     ) -> Result<()> {
         let d = &mut self.direct;
         let metadata = request.metadata;
-        let trace = d.trace.take();
         if let Some(mode) = metadata.mode() {
             self.mode = mode;
         }
+        // Keep the game mode and the original metadata for subsequent
+        // outputs. Only the private mode node goes to the driver.
+        if d.prefer_mailbox {
+            request.metadata.prefer_mailbox();
+            if let Some(trace) = &mut d.trace {
+                trace.set_output_mode_override(Some(super::mailbox::translate(self.mode)));
+            }
+        }
+        let trace = d.trace.take();
         let show = match self.mode {
             vk::PresentModeKHR::IMMEDIATE => dmabuf::Show::Tearing,
             vk::PresentModeKHR::FIFO => dmabuf::Show::Ordered(from),

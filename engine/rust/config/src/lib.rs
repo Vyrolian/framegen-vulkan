@@ -124,6 +124,7 @@ struct Renderer {
     buffer_copy: Option<bool>,
     isolate_output: bool,
     isolated_overlap: bool,
+    prefer_mailbox: bool,
     anti_lag_target: bool,
     tuning: tuning::Tuning,
     copy_queue: CopyMode,
@@ -152,6 +153,10 @@ impl Renderer {
                 .get("isolate_output")
                 .and_then(Item::as_bool)
                 .unwrap_or(true),
+            prefer_mailbox: shared
+                .get("prefer_mailbox")
+                .and_then(Item::as_bool)
+                .unwrap_or(false),
             isolated_overlap: shared
                 .get("isolated_overlap")
                 .and_then(Item::as_bool)
@@ -187,6 +192,7 @@ impl Renderer {
             buffer_copy: self.buffer_copy,
             isolate_output: self.isolate_output,
             isolated_overlap: self.isolated_overlap,
+            prefer_mailbox: self.prefer_mailbox,
             anti_lag_target: self.anti_lag_target,
             tuning: self.tuning,
             copy_queue: self.copy_queue,
@@ -334,6 +340,7 @@ impl Config {
                 buffer_copy: None,
                 isolate_output: true,
                 isolated_overlap: true,
+                prefer_mailbox: false,
                 anti_lag_target: true,
                 tuning: Default::default(),
                 copy_queue: CopyMode::Auto.with_override(get("FGVK_COPY_QUEUE").as_deref()),

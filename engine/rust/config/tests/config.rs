@@ -144,6 +144,7 @@ fn renderer_settings_follow_the_physical_gpu_while_game_choices_stay_on_the_prof
         allow_fp16=false
         [gpu_settings.Other]
         isolated_overlap=false
+        prefer_mailbox=true
         anti_lag_target=false
         output_route='graphics'
         buffer_copy=false
@@ -177,6 +178,8 @@ fn renderer_settings_follow_the_physical_gpu_while_game_choices_stay_on_the_prof
     assert!(!a.startup.isolate_output);
     assert!(b.startup.isolate_output && default.startup.isolate_output);
     assert!(!b.startup.isolated_overlap);
+    assert!(b.startup.prefer_mailbox);
+    assert!(!a.startup.prefer_mailbox && !default.startup.prefer_mailbox);
     assert!(!b.startup.anti_lag_target);
     assert!(a.startup.isolated_overlap && default.startup.isolated_overlap);
     assert!(a.startup.anti_lag_target && default.startup.anti_lag_target);

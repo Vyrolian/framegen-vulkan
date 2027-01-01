@@ -86,6 +86,8 @@ pub struct Startup {
     pub isolate_output: bool,
     /// Offer the next generation a gap between isolated presentations.
     pub isolated_overlap: bool,
+    /// Substitute MAILBOX for IMMEDIATE on supported RADV Wayland surfaces.
+    pub prefer_mailbox: bool,
     pub anti_lag_target: bool,
     pub tuning: crate::tuning::Tuning,
 }

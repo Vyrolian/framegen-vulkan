@@ -66,7 +66,11 @@ On a recognised Mesa driver the layer reads `MESA_VK_WSI_PRESENT_MODE` when it b
 
 The worker uses the supported override for the lifetime of the swapchain. When the surface lacks the requested mode, Mesa keeps the initial application mode and still suppresses later switches, so the worker also keeps that initial mode. If the driver or setting is unknown, or the query is unavailable, incomplete or fails, the worker follows the application's mode. Direct DMA-BUF output bypasses Mesa's presentation code and always follows the application.
 
-The layer passes the original mode and the game's changes through to the driver. This keeps mode validation and the application's image count requirements intact. The [live readings](diagnostics.md#live-readings) distinguish the application and output modes.
+By default the layer passes the original mode and the game's changes through to the driver. This keeps mode validation and the application's image count requirements intact. The [live readings](diagnostics.md#live-readings) distinguish the application and output modes.
+
+With `prefer_mailbox` enabled on RADV Wayland, managed Vulkan swapchains use MAILBOX in place of IMMEDIATE, including per-present mode changes. This avoids requesting asynchronous presentation when KWin must composite. It also disables tearing when direct scanout is possible. The option never consults presentation feedback or changes the pacing policy. FIFO, FIFO_RELAXED, DMA-BUF, X11 and recognised Mesa overrides keep their existing behaviour.
+
+The layer validates presents against the original declaration and changes only the driver request. If the game declares IMMEDIATE without MAILBOX, the driver gets a private mode list with IMMEDIATE replaced after the surface confirms MAILBOX support, compatibility with the other declared modes and sufficient images. A static swapchain uses the ordinary surface limits. If support is uncertain the original request is passed through.
 
 ### Explicit synchronization
 

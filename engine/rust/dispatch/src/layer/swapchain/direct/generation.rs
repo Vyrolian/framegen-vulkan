@@ -127,6 +127,12 @@ impl Setup {
             .is_some_and(|s| s.lanes == crate::backend::Lanes::Required)
     }
 
+    pub(super) fn prefer_mailbox(&self) -> bool {
+        self.profiles
+            .as_ref()
+            .is_some_and(|p| p.startup.startup.prefer_mailbox)
+    }
+
     pub(super) fn isolate_output(&self) -> bool {
         self.profiles.as_ref().is_some_and(|p| {
             p.startup.startup.isolate_output

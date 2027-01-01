@@ -13,6 +13,7 @@ pub(super) mod isolation;
 pub(super) use factory::Factory;
 mod generation;
 mod gpu;
+pub(super) mod mailbox;
 pub(in crate::layer) use generation::Profiles;
 mod output;
 mod readback;
@@ -118,6 +119,7 @@ pub(super) struct Direct {
     drain_fence: Option<vk::Fence>,
     interrupt: Option<Interrupt>,
     modes: Vec<vk::PresentModeKHR>,
+    prefer_mailbox: bool,
     id2: bool,
     timing: bool,
     copies: u64,

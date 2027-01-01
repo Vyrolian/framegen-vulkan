@@ -349,13 +349,22 @@ pub(super) unsafe extern "system" fn create(
                     }
                 }
                 let retry_base = std::mem::take(&mut attempt.retry_base);
-                let first = match (&prepared, &factory) {
-                    (Ok(Some((_, modes))), Some(factory)) if attempt.first => {
-                        factory.first_request(state, app, modes, attempt.packed, retry_base)
+                let mut scratch = direct::mailbox::Lower::default();
+                let mut replacement = Vec::new();
+                let (lower, modes) = match (&prepared, &factory) {
+                    (Ok(Some((_, modes))), Some(_)) => {
+                        // The original, validated chain remains live until create returns.
+                        modes.lower(*app, &mut scratch, &mut replacement, !direct)
                     }
-                    _ => None,
+                    _ => (*app, &[][..]),
                 };
-                let mut adjusted = attempt.request(state, app, factory.as_deref());
+                let first = factory
+                    .as_ref()
+                    .filter(|_| attempt.first)
+                    .and_then(|factory| {
+                        factory.first_request(state, &lower, modes, attempt.packed, retry_base)
+                    });
+                let mut adjusted = attempt.request(state, &lower, factory.as_deref());
                 let stock = (adjusted.min_image_count, adjusted.image_usage);
                 let extra = if let Some(ahead) = first {
                     adjusted.min_image_count = ahead.count;
@@ -431,7 +440,7 @@ pub(super) unsafe extern "system" fn create(
                 let published = contain(Err(FAILED), || match (&prepared, &factory) {
                     (Err(error), _) => Err(*error),
                     (Ok(Some((_, modes))), Some(factory)) => {
-                        factory.publish(state, handle, app, modes.clone(), stage, first)
+                        factory.publish(state, handle, app, modes, stage, first)
                     }
                     _ => state
                         .live
